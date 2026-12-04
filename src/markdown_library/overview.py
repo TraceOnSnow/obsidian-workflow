@@ -37,6 +37,15 @@ def _current_public_hash(library, note, notes):
                                "snapshot": snapshot})["content_hash"]
 
 
+def _retained_in_trash(library, note_id, record):
+    retained = library._path(record['trash'])
+    if not retained.is_file():
+        return False
+    text = _read(retained)
+    properties, _ = _split(text)
+    return _hash(text) == record.get('sha256') and properties.get('id') == note_id
+
+
 def _wiki(note):
     if note.get("catalog_backed"):
         from .relations import wikilink
@@ -309,16 +318,18 @@ def publication_overview(library, review, *, observed_at=None, apply=False):
                 counts['merged'] += 1
                 continue
         if (record.get('deleted') and record.get('trash') and note_id not in items
-                and note_id not in state['publications']):
+                and note_id not in state['publications'] and _retained_in_trash(library, note_id, record)):
             # An explicit private-note deletion with a verified retained draft
             # is an accounted-for Trash entry, not a missing-file incident.
-            retained = library._path(record['trash'])
-            if retained.is_file():
-                text = _read(retained)
-                properties, _ = _split(text)
-                if _hash(text) == record.get('sha256') and properties.get('id') == note_id:
-                    counts['private_trash'] += 1
-                    continue
+            counts['private_trash'] += 1
+            continue
+        if (record.get('deleted') and record.get('trash')
+                and items.get(note_id, {}).get('status') == 'deleted-both-sides'
+                and _retained_in_trash(library, note_id, record)):
+            # Deleted here and observed in the website's own Trash in this same
+            # review: still recoverable on both sides, nothing left to reconcile.
+            counts['both_trash'] += 1
+            continue
         selected = state["publications"].get(note_id, {})
         title = selected.get("snapshot", {}).get("title") or record.get("path") or note_id
         groups["review"].append(f"| {_label(title)} | {_label(record.get('kind', ''))} | 本地当前文件缺失／已回收 | 按稳定身份核对；不推断网站删除 |")
@@ -328,6 +339,7 @@ def publication_overview(library, review, *, observed_at=None, apply=False):
              f"- 网站已公开：**{counts['public']}** 项（{counts['public_work']} 个作品、{counts['public_post']} 篇文章）。",
              f"- 已对应后台、未公开：**{counts['private']}** 项；仅在内容库：**{counts['local']}** 项。",
              f"- 缺失／删除待核对：**{counts['review']}** 项；字段冲突：**{counts['conflicts']}** 项。", "",
+             *([f"- 已删除、库和网站都在回收站（可恢复）：**{counts['both_trash']}** 项。", ""] if counts['both_trash'] else []),
              *([f"- 已按明确确认永久清理：**{counts['purged']}** 项，保留防止重新导入的身份记录。", ""] if counts['purged'] else []),
              *article_lines,
              "发布由明确选版决定，不由文件夹、评分、体验进度或普通保存决定。`status` 是作品体验进度；`payload_observed_status` 是历史观察值，都不是发布按钮。", "",

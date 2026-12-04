@@ -133,10 +133,25 @@ def review_sync(library, client, note_ids=None, *, include_values=False):
                           'baseline': {'state': baseline.get('state')},
                           **({'reason': result['reason']} if result.get('reason') else {})})
             continue
-        if not note:
-            items.append({'id': note_id, 'status': 'local-missing-review', 'baseline': {'state': baseline.get('state')}})
-            continue
         collection, remote_id = baseline['collection'], baseline['remote_id']
+        if not note:
+            missing = {'id': note_id, 'status': 'local-missing-review', 'baseline': {'state': baseline.get('state')}}
+            if record.get('deleted') and record.get('trash'):
+                # An explicit local deletion is settled only when the website
+                # copy is observed in its own Trash too; anything else stays a review.
+                if snapshots is not None:
+                    remote = snapshots[True][collection].get(str(remote_id))
+                    formal = snapshots[False][collection].get(str(remote_id))
+                else:
+                    remote = _call(client.get, collection, remote_id, draft=True, trash=True)
+                    formal = _call(client.get, collection, remote_id, draft=False, trash=True)
+                if remote is not None and remote.get('deletedAt') and (formal is None or formal.get('deletedAt')):
+                    missing.update({'status': 'deleted-both-sides',
+                                    'payload_latest': {'remote_id': remote_id, 'version': remote.get('updatedAt'), 'deleted_at': remote.get('deletedAt')},
+                                    'payload_formal': None if formal is None else {
+                                        'remote_id': remote_id, 'version': formal.get('updatedAt'), 'deleted_at': formal.get('deletedAt')}})
+            items.append(missing)
+            continue
         if snapshots is not None:
             remote = snapshots[True][collection].get(str(remote_id))
             formal = snapshots[False][collection].get(str(remote_id))
