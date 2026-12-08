@@ -85,7 +85,9 @@ def maintain(library, *, project, manifest, apply=False, expected_token=None, ac
             fixed = {'首页.md', '笔记目录.md', '网站内容.md', '使用说明.md', 'AGENTS.md', 'CLAUDE.md',
                      'Copilot库内助手.md', '发表稿/索引.md', '00_收件箱/索引.md', '05_想法池/索引.md',
                      'config/editorial-workflow.json'}
-            if relative not in fixed and not relative.startswith(('templates/', 'config/', 'copilot/skills/personal-library/')):
+            copilot_skill = re.fullmatch(r'copilot/skills/[a-z0-9][a-z0-9-]*/(?:[^/]+/)*[^/]+\.md', relative)
+            if '..' in relative.split('/') or (relative not in fixed and not copilot_skill
+                                               and not relative.startswith(('templates/', 'config/'))):
                 raise LibraryError('Not a maintained utility target: ' + relative)
             if relative in targets or not (relative.endswith('.md') or relative == 'config/editorial-workflow.json'):
                 raise LibraryError('Duplicate or invalid maintenance target')

@@ -92,6 +92,18 @@ class MaintenanceTests(unittest.TestCase):
             self.apply_current()
             self.assertEqual(self.library._path(target).read_text(), 'Initial instructions\n')
 
+    def test_copilot_skill_files_are_maintained_utility_targets(self):
+        for target in ('copilot/skills/write-like-me/SKILL.md', 'copilot/skills/write-like-me/references/edit-learning.md'):
+            self.config['files'] = [{'source': 'source.md', 'target': target}]
+            self.save_manifest()
+            self.apply_current()
+            self.assertEqual(self.library._path(target).read_text(), 'Initial instructions\n')
+        for target in ('copilot/skills/../10_个人记录/Note.md', 'copilot/skills/SKILL.md', 'copilot/skills/Bad Name/SKILL.md'):
+            self.config['files'] = [{'source': 'source.md', 'target': target}]
+            self.save_manifest()
+            with self.assertRaises(LibraryError):
+                self.run_plan()
+
     def test_pending_client_feedback_stays_visible_and_is_never_auto_adopted(self):
         self.apply_current()
         target = self.library._path('config/规则变更待同步.md')
