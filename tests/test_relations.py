@@ -110,26 +110,42 @@ class RoundupSectionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.library = Library.initialize(Path(self.temp.name) / "vault")
         body = ("# 那些年我们一起玩过的SOC\n\n## 方舟：生存进化\n\n```\n## Rust\n```\n\n"
-                "## [英灵神殿](https://example.test)\n\n### 幻兽帕鲁 ###\n\nDon't Starve\n---\n\n---\n\n- list\n---\n")
-        self.roundup = self.library.create(body, title="SOC", kind="post", path="posts/SOC.md", properties={"link": "soc"})
-        self.single = self.library.create("## 幻兽帕鲁\n", title="Palworld", kind="post", path="posts/Palworld.md",
-                                          properties={"link": "palworld"})
+                "## [英灵神殿](https://example.test)\n\n### 幻兽帕鲁 ###\n")
+        self.roundup = self.publish(self.library.create(body, title="SOC", kind="post", path="posts/SOC.md",
+                                                        properties={"link": "soc"}))
+        self.single = self.publish(self.library.create("## 幻兽帕鲁\n", title="Palworld", kind="post",
+                                                       path="posts/Palworld.md", properties={"link": "palworld"}))
         self.works = {}
         for title, post, extra in [("方舟: 生存 进化", self.roundup, {}), ("Valheim", self.roundup, {"aliases": ["英灵神殿"]}),
-                                   ("Rust", self.roundup, {}), ("幻兽帕鲁", self.single, {})]:
-            self.works[title] = self.library.create("", title=title, kind="work", path=f"works/{title}.md",
-                                                    properties={"slug": title, "type": "game", "article": post["id"], **extra})
+                                   ("Rust", self.roundup, {}), ("幻兽帕鲁", self.single, {}),
+                                   ("Unpublished", self.roundup, {})]:
+            properties = {"slug": title, "type": "game", "article": post["id"], **extra}
+            created = self.library.create("", title=title, kind="work", path=f"works/{title}.md", properties=properties)
+            # A Work without a selected publication is not a public card.
+            self.works[title] = created if title == "Unpublished" else self.publish(created)
 
-    def test_headings_skip_code_titles_and_link_markup(self):
+    def publish(self, note):
+        self.library.publish(note["id"], expected_hash=note["sha256"])
+        return note
+
+    def report(self):
+        from markdown_library.bootstrap import _index
+        state, notes = _index(self.library)
+        return roundup_sections(self.library, notes, state)
+
+    def test_headings_follow_rendered_text_and_skip_code(self):
         self.assertEqual(section_headings(self.library.get(self.roundup["id"])["markdown"]),
-                         ["方舟：生存进化", "英灵神殿", "幻兽帕鲁", "Don't Starve"])
+                         ["方舟：生存进化", "英灵神殿", "幻兽帕鲁"])
+        markdown = ("## ![logo](x.png) Hades\n\n## Fish &amp; Chips <small>2020</small>\n\n> ## Quoted\n\n"
+                    "> [!note] Callout\n> ### In callout\n\nDon't\nStarve\n---\n\n1. Item\n---\n\n<div>\n---\n\n"
+                    "    indented\n---\n\n---\n")
+        self.assertEqual([section_key(text) for text in section_headings(markdown)],
+                         ["hades", "fishchips2020", "quoted", "incallout", "dontstarve"])
         self.assertEqual(section_key("ＡＲＫ：Survival Evolved"), section_key("ark survival-evolved"))
         self.assertEqual(section_key("—— · ——"), "")
 
-    def test_shared_article_reports_each_section_and_single_articles_are_ignored(self):
-        from markdown_library.bootstrap import _index
-        state, notes = _index(self.library)
-        report = roundup_sections(self.library, notes, state)
+    def test_shared_published_article_reports_each_public_work_only(self):
+        report = self.report()
         self.assertEqual([post["id"] for post in report], [self.roundup["id"]])
         sections = {row["id"]: row["heading"] for row in report[0]["works"]}
         self.assertEqual(sections, {self.works["方舟: 生存 进化"]["id"]: "方舟：生存进化",
@@ -137,6 +153,13 @@ class RoundupSectionTests(unittest.TestCase):
         result = refresh_relations(self.library)
         self.assertEqual(result["issues"], [])
         self.assertEqual(result["missing_sections"], [{"post": "[[posts/SOC|SOC]]", "work": "[[works/Rust|Rust]]"}])
+
+    def test_unpublished_edits_do_not_change_what_the_website_will_do(self):
+        current = self.library.get(self.roundup["id"])
+        current = self.library.replace(current["id"], current["markdown"] + "\n## Rust\n", expected_hash=current["sha256"])
+        self.assertIn(None, [row["heading"] for row in self.report()[0]["works"]])
+        self.library.publish(current["id"], expected_hash=current["sha256"])
+        self.assertNotIn(None, [row["heading"] for row in self.report()[0]["works"]])
 
 
 if __name__ == "__main__":

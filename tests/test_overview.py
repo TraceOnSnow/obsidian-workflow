@@ -337,6 +337,8 @@ class RoundupSectionOverviewTests(unittest.TestCase):
                                          properties={"slug": "hades", "type": "game", "article": self.post["id"]})
         self.dead_cells = self.library.create("", title="Dead Cells", kind="work", path="works/Dead Cells.md",
                                               properties={"slug": "dead-cells", "type": "game", "article": self.post["id"]})
+        for note in (self.post, self.hades, self.dead_cells):
+            self.library.publish(note["id"], expected_hash=note["sha256"])
 
     def review(self):
         return {"mode": "read-only-review", "items": [{"id": note["id"], "status": "unmapped"}
@@ -350,7 +352,8 @@ class RoundupSectionOverviewTests(unittest.TestCase):
         self.assertIn("| [Roguelites](posts/Roguelites.md) | [Dead Cells](works/Dead%20Cells.md) |", page)
         self.assertNotIn("[Hades](works/Hades.md) |\n", page.split("## 合集文章小标题", 1)[1].split("## ", 1)[0])
         current = self.library.get(self.post["id"])
-        self.library.replace(current["id"], current["markdown"] + "\n## Dead Cells\n", expected_hash=current["sha256"])
+        current = self.library.replace(current["id"], current["markdown"] + "\n## Dead Cells\n", expected_hash=current["sha256"])
+        self.library.publish(current["id"], expected_hash=current["sha256"])
         result = publication_overview(self.library, self.review(), observed_at="second", apply=True)
         self.assertNotIn("missing_sections", result["counts"])
         self.assertNotIn("合集文章小标题", (self.library.vault / REPORT_PATH).read_text())
