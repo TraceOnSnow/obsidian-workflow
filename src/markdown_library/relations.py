@@ -8,6 +8,7 @@ Post.related_works is a derived, private navigation index, never a website field
 from copy import deepcopy
 from pathlib import PurePosixPath
 import re
+import unicodedata
 from urllib.parse import unquote
 
 import yaml
@@ -181,6 +182,90 @@ def patch_properties(markdown, updates):
     return result
 
 
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_HEADING = re.compile(r"^ {0,3}(#{2,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$")
+_SETEXT = re.compile(r"^ {0,3}-+[ \t]*$")
+
+
+def section_key(text):
+    """The website's comparison (src/lib/library/article-anchor.ts): NFKC, case-folded, letters and digits only."""
+    return "".join(char for char in unicodedata.normalize("NFKC", str(text)).lower() if char.isalnum())
+
+
+def _heading_text(text):
+    text = re.sub(r"\[\[([^\]|]*)(?:\|([^\]]*))?\]\]", lambda m: m.group(2) or m.group(1), text)
+    return re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text).strip()
+
+
+def section_headings(markdown):
+    """Plain text of the h2-h6 headings outside fenced code, in document order.
+
+    ATX headings and single-line setext h2 (a text line underlined with ``---``) are recognised.
+    """
+    headings, fence, previous = [], None, None
+    for line in _split(markdown)[1].splitlines():
+        opened = _FENCE.match(line)
+        if fence:
+            if opened and opened.group(1)[0] == fence[0] and len(opened.group(1)) >= len(fence):
+                fence = None
+            continue
+        if opened:
+            fence, previous = opened.group(1), None
+            continue
+        match = _HEADING.match(line)
+        if match:
+            headings.append(_heading_text(match.group(2)))
+            previous = None
+        elif previous is not None and _SETEXT.match(line):
+            headings.append(_heading_text(previous))
+            previous = None
+        else:
+            previous = line if line.strip() and not line.lstrip().startswith(("#", ">", "-", "*", "+", "|")) else None
+    return headings
+
+
+def roundup_sections(library, notes, state):
+    """Read-only: for each Post linked by two or more Works, the section each card will open.
+
+    Mirrors the website rule: the first h2-h6 whose text equals the Work title, else an alias,
+    compared by section_key. A Work without a match links to the article top on the website.
+    A `#Heading` inside a Work.article wikilink is not used: the website matches names only.
+    """
+    from .work_profile import website_properties
+    linked = {}
+    for note in notes.values():
+        if note["properties"]["kind"] != "work":
+            continue
+        try:
+            properties = website_properties(library, note, state)
+            if properties.get("article") is None:
+                continue
+            canonical = canonical_article(library, properties["article"], notes=notes)
+            if canonical is not None and str(canonical) not in notes:
+                # A legacy numeric website ID resolves through its observed sync mapping.
+                display = display_article(library, properties["article"], notes=notes)
+                if isinstance(display, str) and display.startswith("[["):
+                    canonical = canonical_article(library, display, notes=notes)
+        except LibraryError:
+            continue  # Broken relationships are reported by refresh_relations itself.
+        if canonical is not None and str(canonical) in notes:
+            linked.setdefault(str(canonical), []).append((note, properties))
+    report = []
+    for post_id, works in sorted(linked.items(), key=lambda row: notes[row[0]]["path"]):
+        if len(works) < 2:
+            continue
+        headings = [(text, section_key(text)) for text in section_headings(notes[post_id]["markdown"])]
+        rows = []
+        for note, properties in sorted(works, key=lambda row: row[0]["path"]):
+            names = [properties.get("title") or note["properties"].get("title")]
+            names += [alias for alias in properties.get("aliases") or [] if isinstance(alias, str)]
+            heading = next((text for name in names if section_key(name)
+                            for text, key in headings if key == section_key(name)), None)
+            rows.append({"id": note["id"], "work": wikilink(note), "heading": heading})
+        report.append({"id": post_id, "post": wikilink(notes[post_id]), "works": rows})
+    return report
+
+
 def refresh_relations(library, *, apply=False):
     """Preview or refresh relationship links without changing publication intent."""
     from .bootstrap import _index
@@ -240,6 +325,10 @@ def refresh_relations(library, *, apply=False):
         state, indexed = _index(library)
         operations, updated, issues = prepare(state, indexed)
     from .work_profile import website_properties
+    sections = roundup_sections(library, indexed, state)
     return {"applied": bool(apply), "changed": [{"id": note["id"], "path": note["path"]} for note in updated],
             "issues": issues, "relationships": sum(1 for note in indexed.values()
-                if note["properties"]["kind"] == "work" and website_properties(library, note, state).get("article") is not None)}
+                if note["properties"]["kind"] == "work" and website_properties(library, note, state).get("article") is not None),
+            # Informational, never a review item: an unmatched card still links to its article.
+            "missing_sections": [{"post": post["post"], "work": row["work"]}
+                                 for post in sections for row in post["works"] if row["heading"] is None]}

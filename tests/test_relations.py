@@ -3,7 +3,8 @@ import tempfile
 import unittest
 
 from markdown_library.core import Library, LibraryError, _split
-from markdown_library.relations import canonical_article, display_article, patch_properties, refresh_relations
+from markdown_library.relations import (canonical_article, display_article, patch_properties, refresh_relations,
+                                        roundup_sections, section_headings, section_key)
 
 
 class RelationshipTests(unittest.TestCase):
@@ -99,6 +100,43 @@ class RelationshipTests(unittest.TestCase):
         self.assertFalse(result["applied"])
         self.assertTrue(result["issues"])
         self.assertEqual(self.library.get(self.post["id"])["markdown"], original)
+
+
+class RoundupSectionTests(unittest.TestCase):
+    """The library preview of the website rule in src/lib/library/article-anchor.ts."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.library = Library.initialize(Path(self.temp.name) / "vault")
+        body = ("# 那些年我们一起玩过的SOC\n\n## 方舟：生存进化\n\n```\n## Rust\n```\n\n"
+                "## [英灵神殿](https://example.test)\n\n### 幻兽帕鲁 ###\n\nDon't Starve\n---\n\n---\n\n- list\n---\n")
+        self.roundup = self.library.create(body, title="SOC", kind="post", path="posts/SOC.md", properties={"link": "soc"})
+        self.single = self.library.create("## 幻兽帕鲁\n", title="Palworld", kind="post", path="posts/Palworld.md",
+                                          properties={"link": "palworld"})
+        self.works = {}
+        for title, post, extra in [("方舟: 生存 进化", self.roundup, {}), ("Valheim", self.roundup, {"aliases": ["英灵神殿"]}),
+                                   ("Rust", self.roundup, {}), ("幻兽帕鲁", self.single, {})]:
+            self.works[title] = self.library.create("", title=title, kind="work", path=f"works/{title}.md",
+                                                    properties={"slug": title, "type": "game", "article": post["id"], **extra})
+
+    def test_headings_skip_code_titles_and_link_markup(self):
+        self.assertEqual(section_headings(self.library.get(self.roundup["id"])["markdown"]),
+                         ["方舟：生存进化", "英灵神殿", "幻兽帕鲁", "Don't Starve"])
+        self.assertEqual(section_key("ＡＲＫ：Survival Evolved"), section_key("ark survival-evolved"))
+        self.assertEqual(section_key("—— · ——"), "")
+
+    def test_shared_article_reports_each_section_and_single_articles_are_ignored(self):
+        from markdown_library.bootstrap import _index
+        state, notes = _index(self.library)
+        report = roundup_sections(self.library, notes, state)
+        self.assertEqual([post["id"] for post in report], [self.roundup["id"]])
+        sections = {row["id"]: row["heading"] for row in report[0]["works"]}
+        self.assertEqual(sections, {self.works["方舟: 生存 进化"]["id"]: "方舟：生存进化",
+                                    self.works["Valheim"]["id"]: "英灵神殿", self.works["Rust"]["id"]: None})
+        result = refresh_relations(self.library)
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["missing_sections"], [{"post": "[[posts/SOC|SOC]]", "work": "[[works/Rust|Rust]]"}])
 
 
 if __name__ == "__main__":
