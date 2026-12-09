@@ -4,7 +4,7 @@ import json
 from pathlib import Path, PurePosixPath
 
 from .bootstrap import _index
-from .core import LibraryError, _hash
+from .core import LibraryError, _hash, _read
 
 
 def refresh_navigation(library, *, apply=True, expected_token=None, scopes=None):
@@ -30,7 +30,8 @@ def refresh_navigation(library, *, apply=True, expected_token=None, scopes=None)
             if relative.startswith('Blogs/') and not (library.vault / 'Blogs').exists():
                 continue
             target = library._path(relative)
-            previous = target.read_text() if target.exists() else None
+            # Byte-exact, like the journal: universal newlines would hash a CRLF file wrongly.
+            previous = _read(target) if target.exists() else None
             if previous == content:
                 continue
             if previous is not None and (relative.endswith('.base') or not previous.startswith(module.MARKER)):
@@ -47,7 +48,7 @@ def refresh_navigation(library, *, apply=True, expected_token=None, scopes=None)
             raise LibraryError('Navigation preview changed; preview again before applying')
         if writes:
             library._commit(state, writes)
-        verified = all(library._path(p).read_text() == text for p, text, _ in writes)
+        verified = all(_read(library._path(p)) == text for p, text, _ in writes)
         return {'applied': True, 'state': 'refreshed' if verified else 'needs_review',
                 'changed': [p for p, _, _ in writes], 'preserved': preserved, 'readback_verified': verified}
 
