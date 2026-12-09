@@ -37,6 +37,20 @@ class MergeFieldsUnitTests(unittest.TestCase):
         self.assertEqual(result['fields']['aliases'], ['Old', 'New'])
         self.assertNotIn('platforms', result['fields'])
 
+    def test_field_never_carried_by_the_library_follows_the_website(self):
+        # Published without aliases while the website already had them: absent
+        # is not a clear, so the website owns the value and later edits arrive.
+        base_remote = {**self.base, 'aliases': ['a']}
+        result = merge_fields(self.base, base_remote, dict(self.base), {**self.base, 'aliases': ['b']},
+                              collection='works')
+        self.assertEqual(result['status'], 'mergeable')
+        self.assertEqual(result['fields']['aliases'], ['b'])
+
+    def test_library_removal_since_base_still_conflicts(self):
+        base = {**self.base, 'aliases': ['a']}
+        result = merge_fields(base, base, dict(self.base), {**self.base, 'aliases': ['b']}, collection='works')
+        self.assertEqual([c['field'] for c in result['conflicts']], ['aliases'])
+
     def test_local_change_since_base_still_conflicts(self):
         local = {**self.base, 'aliases': ['Library alias']}
         result = merge_fields(self.base, self.base, local, {**self.base, 'aliases': ['Website alias']},

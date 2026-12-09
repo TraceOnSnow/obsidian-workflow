@@ -13,10 +13,12 @@ from .sync import _project, _remote_hash, content_hash
 OBSERVED = frozenset({'_status', 'visibility'})
 REVIEW = frozenset({'article', 'cover', 'frontmatter', 'protectedContent', 'password',
                     'slug', 'link', 'locale', 'type'})
-# Work metadata that is filled in on the website (`works enrich`) and kept in
-# the hidden work profile, never in the works table. With a proven common base
-# and no library change since it, the website value is received even when it
-# is a list; any library change, or no base, still goes to review.
+# Work metadata that is filled in on the website (`works enrich`); compacted
+# Works keep it in the hidden work profile, not the works table. With a proven
+# common base and no library change since it, the website value is received
+# even when it is a list; any library change, or no base, still goes to review.
+# A key the base selection never carried was not owned by the library (absent
+# is not a clear), so a later website edit of it is received as well.
 WEBSITE_PROFILE = frozenset({'aliases', 'coverUrl', 'creators', 'description',
                              'platforms', 'releaseDate', 'sources'})
 
