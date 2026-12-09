@@ -204,6 +204,13 @@ class HTTPMCPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tool.model_dump(by_alias=True)['securitySchemes'],
                 [{'type': 'oauth2', 'scopes': ['library:read']}])
 
+    def test_client_ip_header_is_opt_in_configuration(self):
+        self.assertIsNone(self.app.state.oauth_provider.client_ip_header)
+        configured = build_http_app(self.vault, dict(self.config, client_ip_header='X-Library-Client-IP'))
+        self.assertEqual(configured.state.oauth_provider.client_ip_header, 'x-library-client-ip')
+        with self.assertRaises(ValueError):
+            build_http_app(self.vault, dict(self.config, client_ip_header='X-Client IP'))
+
     def test_private_fixed_config_and_invalid_urls(self):
         directory = self.root / 'config'
         directory.mkdir(mode=0o700)

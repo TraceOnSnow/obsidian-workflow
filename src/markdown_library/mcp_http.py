@@ -1,7 +1,9 @@
 """Authenticated, sessionless HTTPS MCP application for one fixed private Vault.
 
 The production process only binds a Unix socket. HTTPS and the public hostname
-are supplied by the existing reverse proxy; forwarded headers are never trusted.
+are supplied by the existing reverse proxy. Forwarded headers are not trusted,
+except the optional ``client_ip_header`` used only to key owner-login rate
+limits; configure it only when the proxy always overwrites that header.
 """
 from __future__ import annotations
 
@@ -155,7 +157,8 @@ def build_http_app(vault: str | Path, config: Mapping[str, Any]) -> Starlette:
         raise ValueError('read_only must be a boolean')
     scopes = ['library:read'] if read_only else list(SCOPES)
     provider = PersonalOAuthProvider(db_path, issuer_url, resource_url,
-        config['owner_password_hash'], allowed_redirect_uris=config.get('allowed_redirect_uris', ()))
+        config['owner_password_hash'], allowed_redirect_uris=config.get('allowed_redirect_uris', ()),
+        client_ip_header=config.get('client_ip_header'))
     server = build_server(vault_path, read_only=read_only, profile_path=config.get('profile_path'), fastmcp_options={
         'token_verifier': provider,
         'auth': AuthSettings(issuer_url=issuer_url, resource_server_url=resource_url,

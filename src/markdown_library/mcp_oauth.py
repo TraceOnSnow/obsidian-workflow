@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,10 @@ _COOKIE = "__Host-library-owner"
 _CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
 _CONNECTOR_CALLBACK = re.compile(r"https://chatgpt\.com/connector/oauth/[A-Za-z0-9_-]{1,200}\Z")
 _LOOPBACK_CALLBACK_PATH = re.compile(r"/callback(?:/[A-Za-z0-9_-]{1,200})?\Z")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}\Z")
+# Wrong owner passwords tolerated for one pending authorization request. After
+# this many the request is deleted and the owner starts a new login.
+MAX_PENDING_FAILURES = 5
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store", "Pragma": "no-cache",
     "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
@@ -100,8 +105,15 @@ class PersonalOAuthProvider:
     """
 
     def __init__(self, db_path, issuer_url: str, resource_url: str,
-                 owner_password_hash: str, allowed_redirect_uris=()):
+                 owner_password_hash: str, allowed_redirect_uris=(), client_ip_header=None):
         _password_parts(owner_password_hash)
+        # Optional header carrying the visitor address for per-IP login limits.
+        # Only set it when the reverse proxy always overwrites this header;
+        # otherwise visitors could choose their own rate-limit bucket.
+        if client_ip_header is not None and (not isinstance(client_ip_header, str)
+                                             or not _HEADER_NAME.fullmatch(client_ip_header)):
+            raise ValueError("client_ip_header must be a plain HTTP header name")
+        self.client_ip_header = client_ip_header.lower() if client_ip_header else None
         self.issuer_url = self._https_url(issuer_url)
         self.resource_url = self._https_url(resource_url)
         self.owner_password_hash = owner_password_hash
@@ -173,6 +185,44 @@ class PersonalOAuthProvider:
                 return False
             db.execute("UPDATE limits SET count=count+1 WHERE key=?", (key,))
             return True
+
+    def _refund(self, key: str):
+        """Return one unit reserved by ``_limit`` (the attempt did not fail)."""
+        with self._connect() as db:
+            db.execute("UPDATE limits SET count=count-1 WHERE key=? AND count>0", (key,))
+
+    def _client_ip(self, request: Request) -> str:
+        if not self.client_ip_header:
+            return request.client.host if request.client else "unknown"
+        values = request.headers.getlist(self.client_ip_header)
+        try:
+            address = ipaddress.ip_address(values[0].strip()) if len(values) == 1 else None
+        except ValueError:
+            address = None
+        if address is None:
+            return "unknown"
+        if address.version == 6:
+            if address.ipv4_mapped is not None:
+                return str(address.ipv4_mapped)
+            # One IPv6 subscriber normally controls a whole /64.
+            return str(ipaddress.ip_network(f"{address}/64", strict=False))
+        return str(address)
+
+    def _record_password_failure(self, pending: str):
+        """Count a wrong password for this pending request; drop it at the limit."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT payload FROM objects WHERE kind='pending' AND digest=? AND expires>?",
+                             (_digest(pending), time.time())).fetchone()
+            if row is None:
+                return
+            data = json.loads(row["payload"])
+            data["failures"] = data.get("failures", 0) + 1
+            if data["failures"] >= MAX_PENDING_FAILURES:
+                db.execute("DELETE FROM objects WHERE kind='pending' AND digest=?", (_digest(pending),))
+            else:
+                db.execute("UPDATE objects SET payload=? WHERE kind='pending' AND digest=?",
+                           (json.dumps(data), _digest(pending)))
 
     def _load(self, kind, raw):
         if not isinstance(raw, str) or not 16 <= len(raw) <= 512:
@@ -409,14 +459,22 @@ button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-si
         if decision not in {"allow", "deny"}:
             return self._error("Choose authorize or deny")
         if decision == "allow":
-            ip = request.client.host if request.client else "unknown"
-            if not self._limit("login-ip:" + _digest(ip), 10, 900) or not self._limit("login-global", 40, 900):
-                return self._error("Too many attempts. Please retry in 15 minutes.", 429)
-            # This private single-owner endpoint is rate-limited before the fixed-cost
-            # KDF. Keep verification in-process; no password enters a work queue.
+            # Reserve one attempt in each limiter before the fixed-cost KDF, so
+            # concurrent guesses stay bounded; return it unless the password fails.
+            reserved = []
+            for key, maximum in (("login-ip:" + _digest(self._client_ip(request)), 10), ("login-global", 40)):
+                if not self._limit(key, maximum, 900):
+                    for earlier in reserved:
+                        self._refund(earlier)
+                    return self._error("Too many attempts. Please retry in 15 minutes.", 429)
+                reserved.append(key)
+            # Keep verification in-process; no password enters a work queue.
             valid = verify_owner_password(value("password"), self.owner_password_hash)
             if not valid:
+                self._record_password_failure(pending)
                 return self._error("Password was not accepted. Reload authorization to retry.", 403)
+            for key in reserved:
+                self._refund(key)
         params = AuthorizationParams.model_validate(data["params"])
         code = secrets.token_urlsafe(32)
         with self._connect() as db:
