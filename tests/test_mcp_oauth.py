@@ -320,6 +320,35 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
             await self.http.post("/library-auth/login", data={**retry, "password": "wrong"})
         self.assertEqual((await self.http.post("/library-auth/login", data=retry)).status_code, 303)
 
+    async def test_invalid_registrations_do_not_consume_registration_budget(self):
+        for _ in range(100):
+            response = await self.register(redirect_uris=["https://evil.example/callback"])
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual((await self.register(scope="admin")).status_code, 400)
+        self.assertEqual((await self.register()).status_code, 201)
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE limits SET count=100 WHERE key='registration-global'")
+        self.assertEqual((await self.register()).status_code, 429)
+
+    async def test_idle_never_authorized_clients_expire_but_authorized_and_legacy_remain(self):
+        idle = (await self.register()).json()
+        authorized = (await self.register()).json()
+        await self.grant(authorized)
+        legacy = (await self.register()).json()
+        in_progress = (await self.register()).json()
+        with sqlite3.connect(self.db_path) as db:
+            # Clients registered before idle tracking carry no marker: keep them.
+            for row in db.execute("SELECT digest,payload FROM objects WHERE kind='unauthorized-client'").fetchall():
+                if legacy["client_id"] in row[1]:
+                    db.execute("DELETE FROM objects WHERE kind='unauthorized-client' AND digest=?", (row[0],))
+            db.execute("UPDATE objects SET expires=0 WHERE kind='unauthorized-client'")
+        self.assertEqual((await self.start(in_progress)).status_code, 302)
+        self.assertEqual((await self.start(authorized)).status_code, 302)
+        self.assertEqual((await self.register()).status_code, 201)
+        self.assertIsNone(await self.provider.get_client(idle["client_id"]))
+        for kept in (authorized, legacy, in_progress):
+            self.assertIsNotNone(await self.provider.get_client(kept["client_id"]))
+
     async def test_client_secret_authentication_and_refresh_scope_audience(self):
         client = (await self.register(token_endpoint_auth_method="client_secret_post")).json()
         code = await self.grant(client)

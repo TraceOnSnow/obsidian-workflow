@@ -41,6 +41,13 @@ _HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}\Z")
 # Wrong owner passwords tolerated for one pending authorization request. After
 # this many the request is deleted and the owner starts a new login.
 MAX_PENDING_FAILURES = 5
+# A dynamically registered client that never received an authorization code is
+# removed this long after registration. Clients that were ever authorized, and
+# clients registered before this tracking existed, are never removed automatically.
+IDLE_CLIENT_SECONDS = 30 * 86400
+# Objects row marking a client that has not been authorized yet; its ``expires``
+# is the time from which the idle client may be removed.
+_UNAUTHORIZED = "unauthorized-client"
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store", "Pragma": "no-cache",
     "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
@@ -256,12 +263,29 @@ class PersonalOAuthProvider:
             raise RegistrationError("invalid_client_metadata", "Client metadata is too large")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._remove_idle_clients(db)
             if db.execute("SELECT count(*) FROM clients").fetchone()[0] >= 1000:
                 raise RegistrationError("invalid_client_metadata", "Client registration capacity reached")
             try:
                 db.execute("INSERT INTO clients VALUES (?,?)", (client_info.client_id, payload))
             except sqlite3.IntegrityError:
                 raise RegistrationError("invalid_client_metadata", "Client already registered") from None
+            self._store(db, _UNAUTHORIZED, client_info.client_id, {"client_id": client_info.client_id},
+                        time.time() + IDLE_CLIENT_SECONDS)
+
+    @staticmethod
+    def _remove_idle_clients(db):
+        """Delete never-authorized clients past their idle period (no live login)."""
+        now = time.time()
+        rows = db.execute("SELECT digest,payload FROM objects WHERE kind=? AND expires<=?",
+                          (_UNAUTHORIZED, now)).fetchall()
+        for row in rows:
+            client_id = json.loads(row["payload"])["client_id"]
+            if db.execute("SELECT 1 FROM objects WHERE kind='pending' AND expires>? "
+                          "AND json_extract(payload,'$.client_id')=?", (now, client_id)).fetchone():
+                continue
+            db.execute("DELETE FROM clients WHERE id=?", (client_id,))
+            db.execute("DELETE FROM objects WHERE kind=? AND digest=?", (_UNAUTHORIZED, row["digest"]))
 
     async def authorize(self, client, params):
         if not self._allowed_redirect(str(params.redirect_uri)) or str(params.redirect_uri) not in [str(u) for u in client.redirect_uris or []]:
@@ -278,7 +302,8 @@ class PersonalOAuthProvider:
         pending = secrets.token_urlsafe(32)
         params = params.model_copy(update={"resource": self.resource_url, "scopes": scopes})
         with self._connect() as db:
-            db.execute("DELETE FROM objects WHERE expires<?", (time.time(),))
+            # Idle-client markers use expires as a removal date; only registration removes them.
+            db.execute("DELETE FROM objects WHERE expires<? AND kind!=?", (time.time(), _UNAUTHORIZED))
             self._store(db, "pending", pending,
                         {"client_id": client.client_id, "params": params.model_dump(mode="json")}, time.time() + 600)
         return self.issuer_url + "/login?" + urlencode({"request": pending})
@@ -351,7 +376,8 @@ class PersonalOAuthProvider:
     def revoke_all_tokens(self):
         """Local operator action: invalidate every grant, token and browser login."""
         with self._connect() as db:
-            db.execute("DELETE FROM objects")
+            # Idle-client markers are bookkeeping, not grants; keep them.
+            db.execute("DELETE FROM objects WHERE kind!=?", (_UNAUTHORIZED,))
 
     def delete_client(self, client_id):
         """Local operator action: remove a client and all its authorization state."""
@@ -488,6 +514,8 @@ button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-si
                 grant = {"client_id": data["client_id"], "subject": "owner", "expires_at": expires,
                          **params.model_dump(mode="json", exclude={"state"})}
                 self._store(db, "code", code, grant, expires)
+                db.execute("DELETE FROM objects WHERE kind=? AND digest=?",
+                           (_UNAUTHORIZED, _digest(data["client_id"])))
         uri = construct_redirect_uri(str(params.redirect_uri), state=params.state,
                                      **({"code": code} if decision == "allow" else {"error": "access_denied"}))
         response = RedirectResponse(uri, status_code=303,
@@ -514,7 +542,8 @@ class _GuardedEndpoint:
                 return await JSONResponse({"error": "invalid_request"}, status_code=413, headers=_SECURITY_HEADERS)(scope, receive, send)
             if not message.get("more_body", False):
                 break
-        if self.path == "/register" and not self.provider._limit("registration-global", 100, 86400):
+        registering = self.path == "/register"
+        if registering and not self.provider._limit("registration-global", 100, 86400):
             return await JSONResponse({"error": "temporarily_unavailable"}, status_code=429, headers=_SECURITY_HEADERS)(scope, receive, send)
         if self.path == "/token":
             content_type = dict(scope.get("headers", [])).get(b"content-type", b"").decode("latin1").split(";")[0].strip().lower()
@@ -550,4 +579,18 @@ class _GuardedEndpoint:
                 delivered = True
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
             return await receive()
-        await self.app(scope, replay, send)
+        if not registering:
+            return await self.app(scope, replay, send)
+        # The daily budget is reserved atomically above, but only a stored
+        # client keeps it: invalid or rejected bodies return their unit.
+        registered = False
+        async def observe(message):
+            nonlocal registered
+            if message["type"] == "http.response.start":
+                registered = message["status"] == 201
+            await send(message)
+        try:
+            await self.app(scope, replay, observe)
+        finally:
+            if not registered:
+                self.provider._refund("registration-global")
