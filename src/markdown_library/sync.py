@@ -228,6 +228,40 @@ def _action(export: Mapping[str, Any], action: str, reason: str,
     return result
 
 
+def _bind_experience_ids(local_rows: Any, remote_rows: Any) -> list[dict[str, Any]] | None:
+    """Carry existing website row IDs to local experience rows that lack one.
+
+    A local row without an ID takes the ID of the one website row with the same
+    startedOn/endedOn, when that pair is unique on both sides and the website
+    row is not already referenced by ID. Rows left without an ID are new and
+    are sent without one; Payload assigns the ID and read-back tolerates
+    server-filled row IDs. Returns None (review required) unless every website
+    row is accounted for, so no existing row identity is replaced or dropped.
+    """
+    if not isinstance(local_rows, list) or not isinstance(remote_rows, list):
+        return None
+    if any(not isinstance(row, Mapping) for row in local_rows + remote_rows):
+        return None
+    remote_ids = [row.get("id") for row in remote_rows]
+    if any(not isinstance(value, str) or not value for value in remote_ids) or len(set(remote_ids)) != len(remote_ids):
+        return None
+    referenced = {row["id"] for row in local_rows if row.get("id")}
+    dates = lambda row: (row.get("startedOn"), row.get("endedOn"))
+    unreferenced = [row for row in remote_rows if row["id"] not in referenced]
+    missing = [row for row in local_rows if not row.get("id")]
+    result = [dict(row) for row in local_rows]
+    for index, row in enumerate(local_rows):
+        if row.get("id"):
+            continue
+        candidates = [remote for remote in unreferenced if dates(remote) == dates(row)]
+        if len(candidates) == 1 and sum(dates(other) == dates(row) for other in missing) == 1:
+            result[index]["id"] = candidates[0]["id"]
+            referenced.add(candidates[0]["id"])
+    if any(value not in referenced for value in remote_ids):
+        return None
+    return result
+
+
 def plan_sync(
     publications: Iterable[Mapping[str, Any]],
     baselines: Mapping[str, Mapping[str, Any]],
@@ -335,7 +369,17 @@ def plan_sync(
                     actions.append(_action(export, "conflict", "baseline-values-required-for-empty-update", remote))
                     continue
                 # Never erase existing Payload array-row identities by accident.
-                risky_arrays = [name for name in ROW_FIELDS if name in fields
+                # Experience rows without an ID keep the website row they
+                # uniquely match by dates; anything else unaccounted for is
+                # still reviewed.
+                bound_arrays = set()
+                if "experiences" in fields and fields["experiences"] and not all(
+                        row.get("id") for row in fields["experiences"]):
+                    bound = _bind_experience_ids(fields["experiences"], remote.get("experiences") or [])
+                    if bound is not None:
+                        fields["experiences"] = bound
+                        bound_arrays.add("experiences")
+                risky_arrays = [name for name in ROW_FIELDS if name in fields and name not in bound_arrays
                                 and any(row.get("id") for row in (remote.get(name) or []))
                                 and (not fields[name] or not all(row.get("id") for row in fields[name]))]
                 if risky_arrays:

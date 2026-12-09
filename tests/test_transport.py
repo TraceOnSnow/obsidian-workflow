@@ -89,11 +89,11 @@ class FakePayload:
             defaults = {"startedOn": None, "endedOn": None, "status": "completed",
                         "platform": None, "progress": None, "note": None}
             row["experiences"] = [{**defaults, **item,
-                                   "id": item["id"] if item["id"] in known else "c" * 24}
+                                   "id": item["id"] if item.get("id") in known else "c" * 24}
                                   for item in row.get("experiences", [])]
         if not draft and collection == "works" and self.regenerate_published_experience_ids:
             known = {item["id"] for item in self.base[collection][str(remote_id)].get("experiences", [])}
-            row["experiences"] = [{**item, "id": item["id"] if item["id"] in known else "d" * 24}
+            row["experiences"] = [{**item, "id": item["id"] if item.get("id") in known else "d" * 24}
                                   for item in row.get("experiences", [])]
         if not draft and self.publish_mismatch:
             row["title"] = "unexpected server title"
