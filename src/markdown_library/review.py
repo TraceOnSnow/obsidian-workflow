@@ -24,7 +24,7 @@ def prepare_review(library, state, note, remote, *, formal=None, notes=None, lib
     left, right, evidence = recover_base(library, note_id, baseline, accepted, state['baselines'], library_state=library_state, notes=notes)
     local = local_fields(note, collection, state['baselines'], library=library, notes=notes)
     incoming = remote_fields(remote, collection)
-    merge = merge_fields(left, right, local, incoming)
+    merge = merge_fields(left, right, local, incoming, collection=collection)
     selection = {'state': selected.get('state'), 'sha256': selected.get('sha256'),
                  'record_hash': content_hash(selected)} if selected else None
     selection_fields = None

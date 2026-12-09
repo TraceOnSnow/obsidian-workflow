@@ -13,6 +13,12 @@ from .sync import _project, _remote_hash, content_hash
 OBSERVED = frozenset({'_status', 'visibility'})
 REVIEW = frozenset({'article', 'cover', 'frontmatter', 'protectedContent', 'password',
                     'slug', 'link', 'locale', 'type'})
+# Work metadata that is filled in on the website (`works enrich`) and kept in
+# the hidden work profile, never in the works table. With a proven common base
+# and no library change since it, the website value is received even when it
+# is a list; any library change, or no base, still goes to review.
+WEBSITE_PROFILE = frozenset({'aliases', 'coverUrl', 'creators', 'description',
+                             'platforms', 'releaseDate', 'sources'})
 
 
 def remote_fields(row, collection):
@@ -57,12 +63,15 @@ def _set(fields, key, value):
         fields.pop(key, None)
 
 
-def merge_fields(base_local, base_remote, local, remote):
+def merge_fields(base_local, base_remote, local, remote, *, collection=None):
     """Compare against each side's verified observation (server defaults differ).
 
-    Compound values are atomic and require review if received from Payload.
-    Local-only compound edits are retained, without approving them for publishing.
+    Compound values are atomic and require review if received from Payload,
+    except Work WEBSITE_PROFILE fields the library has not changed since a
+    proven base. Local-only compound edits are retained, without approving
+    them for publishing.
     """
+    profile_fields = WEBSITE_PROFILE if collection == 'works' else frozenset()
     known = base_local is not None and base_remote is not None
     merged, conflicts, received, kept = deepcopy(local), [], [], []
     local_changes, remote_changes = [], []
@@ -90,6 +99,10 @@ def merge_fields(base_local, base_remote, local, remote):
         compound = any(isinstance(value.get('value'), (list, dict)) for value in (left, right, before_right))
         if not known:
             reason = 'base-unavailable'
+        elif key in profile_fields and not local_changed:
+            _set(merged, key, right)
+            received.append(key)
+            continue
         elif (key in REVIEW or compound or
               (key == 'markdown' and isinstance(right.get('value'), str) and
                re.search(r'^[ \t]*:{3,}[ \t]*encrypted\b', right['value'], re.MULTILINE))):
