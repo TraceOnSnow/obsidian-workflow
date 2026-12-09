@@ -444,12 +444,15 @@ class PersonalOAuthProvider:
 main{{max-width:480px;margin:8vh auto;padding:32px;background:white;border:1px solid #e4e4df;border-radius:16px}}
 h1{{font-size:24px;margin-top:0}}input[type=password]{{display:block;box-sizing:border-box;width:100%;padding:12px;margin-top:8px;border:1px solid #aaa;border-radius:8px;font:inherit}}
 button{{padding:10px 18px;border:0;border-radius:8px;background:#252b27;color:white;font:inherit;cursor:pointer}}
-button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-size:13px;color:#666;overflow-wrap:anywhere}}label{{display:block;margin-top:24px}}</style>
+button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-size:13px;color:#666;overflow-wrap:anywhere}}label{{display:block;margin-top:24px}}
+.note{{font-size:14px;color:#555}}dl{{margin:0}}dt{{font-size:14px;color:#555}}dd{{margin:0 0 8px;overflow-wrap:anywhere}}</style>
 <main><h1>连接个人内容库</h1>
 <p><strong>{esc(client.client_name or '当前客户端')}</strong> 请求访问你的私人内容库。</p>
+<p class="note">名称由客户端自行填写。请核对下方回调地址是否属于你正在连接的应用；不认识就取消。</p>
+<dl><dt>回调地址</dt><dd><code>{esc(str(data['params']['redirect_uri']))}</code></dd>
+<dt>客户端 ID</dt><dd><code>{esc(client.client_id or '')}</code></dd></dl>
 <p>允许后可以读取私人笔记，以及保存和恢复当前稿。网站发布需要通过原来的发布入口另行操作。</p>
-<details><summary>连接详情</summary><p>权限：{esc(', '.join(data['params']['scopes']))}</p>
-<p>回调地址：{esc(str(data['params']['redirect_uri']))}</p></details>
+<details><summary>连接详情</summary><p>权限：{esc(', '.join(data['params']['scopes']))}</p></details>
 <form method="post" action="{esc(self.issuer_url + '/login', quote=True)}">
 <input type="hidden" name="request" value="{esc(pending, quote=True)}">
 <input type="hidden" name="csrf" value="{esc(csrf, quote=True)}">

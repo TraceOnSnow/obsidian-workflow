@@ -349,6 +349,13 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
         for kept in (authorized, legacy, in_progress):
             self.assertIsNotNone(await self.provider.get_client(kept["client_id"]))
 
+    async def test_consent_page_shows_client_id_and_exact_callback(self):
+        client = (await self.register(redirect_uris=["http://127.0.0.1:43123/callback/desk_1"])).json()
+        _, page = await self.login_form(client, redirect_uri="http://127.0.0.1:43123/callback/desk_1")
+        visible = page.text.split("<details", 1)[0]
+        self.assertIn(html.escape(client["client_id"]), visible)
+        self.assertIn("http://127.0.0.1:43123/callback/desk_1", visible)
+
     async def test_client_secret_authentication_and_refresh_scope_audience(self):
         client = (await self.register(token_endpoint_auth_method="client_secret_post")).json()
         code = await self.grant(client)
