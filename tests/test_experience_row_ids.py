@@ -52,6 +52,15 @@ class BindExperienceIdsTests(unittest.TestCase):
                                               [{"id": A, "endedOn": "2024"}]),
                          [{"id": A, "endedOn": "2024"}, {"endedOn": "2024"}])
 
+    def test_empty_repeated_or_unknown_local_ids_keep_the_review_path(self):
+        remote = [{"id": A, "endedOn": "2024"}]
+        for local in ([{"id": None, "endedOn": "2024"}, {"endedOn": "2026"}],
+                      [{"id": "", "endedOn": "2024"}, {"endedOn": "2026"}],
+                      [{"id": A, "endedOn": "2024"}, {"id": A, "endedOn": "2024"}, {"endedOn": "2026"}],
+                      [{"id": A, "endedOn": "2024"}, {"id": B, "endedOn": "2025"}, {"endedOn": "2026"}]):
+            with self.subTest(local=local):
+                self.assertIsNone(_bind_experience_ids(local, remote))
+
     def test_website_rows_without_valid_ids_are_not_trusted(self):
         self.assertIsNone(_bind_experience_ids([{"endedOn": "2024"}], [{"endedOn": "2024"}]))
         self.assertIsNone(_bind_experience_ids([{"endedOn": "2024"}], [{"id": A}, {"id": A}]))

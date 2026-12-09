@@ -245,13 +245,17 @@ def _bind_experience_ids(local_rows: Any, remote_rows: Any) -> list[dict[str, An
     remote_ids = [row.get("id") for row in remote_rows]
     if any(not isinstance(value, str) or not value for value in remote_ids) or len(set(remote_ids)) != len(remote_ids):
         return None
-    referenced = {row["id"] for row in local_rows if row.get("id")}
+    local_ids = [row["id"] for row in local_rows if "id" in row]
+    # Empty, repeated or made-up local IDs keep the earlier review path.
+    if any(value not in remote_ids for value in local_ids) or len(set(local_ids)) != len(local_ids):
+        return None
+    referenced = set(local_ids)
     dates = lambda row: (row.get("startedOn"), row.get("endedOn"))
     unreferenced = [row for row in remote_rows if row["id"] not in referenced]
-    missing = [row for row in local_rows if not row.get("id")]
+    missing = [row for row in local_rows if "id" not in row]
     result = [dict(row) for row in local_rows]
     for index, row in enumerate(local_rows):
-        if row.get("id"):
+        if "id" in row:
             continue
         candidates = [remote for remote in unreferenced if dates(remote) == dates(row)]
         if len(candidates) == 1 and sum(dates(other) == dates(row) for other in missing) == 1:
