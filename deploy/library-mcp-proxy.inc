@@ -7,6 +7,10 @@ proxy_set_header Host example.com;
 proxy_set_header X-Forwarded-Host example.com;
 proxy_set_header X-Forwarded-Proto https;
 proxy_set_header Connection "";
+# Optional per-visitor owner-login limits: pair with "client_ip_header" in the
+# private config. Behind Cloudflare, resolve the visitor first (realip with
+# Cloudflare ranges + CF-Connecting-IP). This line must always overwrite the header.
+# proxy_set_header X-Library-Client-IP $remote_addr;
 proxy_buffering off;
 proxy_request_buffering off;
 proxy_read_timeout 120s;
