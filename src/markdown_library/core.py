@@ -318,9 +318,20 @@ class Library:
         for relative, expected in removes or []:
             operations.append({"path": relative, "markdown": None, "expected": expected})
         transaction = {"state": state, "operations": operations}
+        # Refuse a stale write before journaling it: a journal left behind by a write that never
+        # started would make every later load fail until someone removed it by hand.
+        self._check_operations(transaction, "Refusing to write over an external edit: {path}; reload and try again")
         serialized = json.dumps(transaction, ensure_ascii=False, allow_nan=False)
         self._atomic(".markdown-library/transaction.json", serialized)
         self._replay(transaction)
+
+    def _check_operations(self, transaction, message):
+        for operation in transaction["operations"]:
+            destination = self._path(operation["path"])
+            actual = _hash(_read(destination)) if destination.exists() else None
+            desired = _hash(operation["markdown"]) if operation["markdown"] is not None else None
+            if actual not in {operation["expected"], desired}:
+                raise LibraryError(message.format(path=operation["path"]))
 
     def _replay(self, transaction):
         for operation in transaction["operations"]:
