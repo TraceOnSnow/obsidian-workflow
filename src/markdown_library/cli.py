@@ -28,12 +28,17 @@ def parser():
     search.add_argument('--folder')
     search.add_argument('--limit', type=int, default=20)
     search.add_argument('--offset', type=int, default=0)
-    check = commands.add_parser('check', help='Read-only editorial checks from the Vault rules file; exits 2 when anything is found')
+    check = commands.add_parser('check', help='Read-only editorial checks from the Vault rules file; exits 2 when an error-level rule matches')
     check.add_argument('ids', nargs='*')
     check.add_argument('--kind', choices=['note', 'work', 'post'])
     check.add_argument('--folder')
     check.add_argument('--rules', type=Path, help='Rules JSON; default <vault>/config/editorial-checks.json')
     check.add_argument('--limit', type=int, default=200)
+    revision = commands.add_parser('revision-diff', help='Read-only sentence-level comparison of two revisions of one note')
+    revision.add_argument('id')
+    revision.add_argument('--from', dest='from_revision', required=True, help='Earlier revision SHA256 (unique prefix ok)')
+    revision.add_argument('--to', dest='to_revision', default='current', help='Later revision SHA256, or current (default)')
+    revision.add_argument('--limit', type=int, default=200)
     report = commands.add_parser('time-report', help='Summarize recorded device time per day; --apply fills the daily note heading')
     report.add_argument('dates', nargs='*', help='YYYY-MM-DD; default: the latest recorded days')
     report.add_argument('--days', type=int, default=7)
@@ -270,6 +275,10 @@ def dispatch(arguments):
         from .checks import check_notes
         return check_notes(library, ids=arguments.ids, kind=arguments.kind, folder=arguments.folder,
                            rules_path=arguments.rules, limit=arguments.limit)
+    if action == 'revision-diff':
+        from .revision_diff import revision_diff
+        return revision_diff(library, arguments.id, from_revision=arguments.from_revision,
+                             to_revision=arguments.to_revision, limit=arguments.limit)
     if action == 'time-report':
         from .time_report import time_report
         return time_report(library, dates=arguments.dates, days=arguments.days, apply=arguments.apply,

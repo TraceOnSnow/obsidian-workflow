@@ -16,6 +16,11 @@ Rules file::
 ``path_pattern`` narrows a rule to matching paths. ``ignore_line_pattern`` skips
 body lines a line-based rule should not look at, such as a private backlink.
 
+``level`` is ``error`` (default) or ``warning``. Warnings are reported the same
+way but do not make the result unclean: use them for heuristic style signals
+(for example phrases that often come from generated text) that a person or
+agent should look at, where a match is not by itself a violation.
+
 Rule types:
 
 ``forbid``               pattern must not match any body line outside fenced code
@@ -32,6 +37,7 @@ from .core import LibraryError, _split
 
 DEFAULT_RULES = 'config/editorial-checks.json'
 TYPES = ('forbid', 'forbid-in-code-span', 'require', 'filename')
+LEVELS = ('error', 'warning')
 _SPAN = re.compile(r'(`+)(.+?)\1')
 
 
@@ -51,15 +57,16 @@ def load_rules(library, path=None):
             raise LibraryError('Every editorial rule needs a unique string id')
         seen.add(raw['id'])
         unknown = set(raw) - {'id', 'type', 'pattern', 'message', 'kinds', 'folders', 'exclude_folders', 'path_pattern',
-                             'ignore_line_pattern'}
-        if unknown or raw.get('type') not in TYPES or not isinstance(raw.get('pattern'), str) or not raw['pattern']:
+                             'ignore_line_pattern', 'level'}
+        if unknown or raw.get('type') not in TYPES or not isinstance(raw.get('pattern'), str) or not raw['pattern'] \
+                or raw.get('level', 'error') not in LEVELS:
             raise LibraryError(f'Invalid editorial rule {raw["id"]}')
         for name in ('kinds', 'folders', 'exclude_folders'):
             value = raw.get(name, [])
             if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
                 raise LibraryError(f'Invalid {name} in editorial rule {raw["id"]}')
         try:
-            rules.append(raw | {'_pattern': re.compile(raw['pattern']),
+            rules.append(raw | {'level': raw.get('level', 'error'), '_pattern': re.compile(raw['pattern']),
                                 '_path': re.compile(raw['path_pattern']) if raw.get('path_pattern') else None,
                                 '_ignore': re.compile(raw['ignore_line_pattern'])
                                            if raw.get('ignore_line_pattern') else None})
@@ -123,12 +130,14 @@ def check_notes(library, *, ids=None, folder=None, kind=None, rules_path=None, l
             selected = list(notes.values())
         selected = sorted((n for n in selected if (kind is None or n['properties']['kind'] == kind)
                            and (prefix is None or n['path'].startswith(prefix))), key=lambda n: n['path'])
-    findings, counts = [], {}
+    findings, counts, levels = [], {}, {'error': 0, 'warning': 0}
 
     def report(note, rule, line, excerpt):
         counts[rule['id']] = counts.get(rule['id'], 0) + 1
-        if len(findings) < limit:
-            findings.append({'id': note['id'], 'path': note['path'], 'rule': rule['id'],
+        levels[rule['level']] += 1
+        # Warnings are listed after errors, so a long list of hints never hides a failure.
+        if len(findings) < limit or rule['level'] == 'error':
+            findings.append({'id': note['id'], 'path': note['path'], 'rule': rule['id'], 'level': rule['level'],
                              'message': rule.get('message', ''), 'line': line, 'excerpt': excerpt})
 
     for note in selected:
@@ -157,5 +166,7 @@ def check_notes(library, *, ids=None, folder=None, kind=None, rules_path=None, l
                         if pattern.search(span.group(2)):
                             report(note, rule, number, span.group(0)[:80])
     total = sum(counts.values())
-    return {'rules': len(rules), 'checked': len(selected), 'clean': total == 0, 'total': total,
+    findings = sorted(findings, key=lambda finding: finding['level'] != 'error')[:limit]
+    return {'rules': len(rules), 'checked': len(selected), 'clean': levels['error'] == 0, 'total': total,
+            'errors': levels['error'], 'warnings': levels['warning'],
             'counts': dict(sorted(counts.items())), 'findings': findings, 'truncated': total > len(findings)}

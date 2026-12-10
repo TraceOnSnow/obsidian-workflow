@@ -52,8 +52,10 @@ the number of applications listed, display names (`app_names`) and groups
 
 `check` reads a rules file kept with the Vault (default
 `config/editorial-checks.json`, or `--rules FILE`) and reports violations
-without editing anything. It exits 2 when something is found, so it can gate
-filing or publishing. Limit it with note IDs, `--folder` or `--kind`.
+without editing anything. It exits 2 when an error-level rule matches, so it
+can gate filing or publishing; warning-level findings are listed (with
+`errors` and `warnings` totals, errors first) but leave the exit code at 0.
+Limit it with note IDs, `--folder` or `--kind`.
 
 ```sh
 markdown-library --vault /absolute/vault check
@@ -62,7 +64,10 @@ markdown-library --vault /absolute/vault check NOTE_ID --kind post
 
 The rules are private policy and are not part of this repository. Each rule has
 an `id`, a `type` and a regular-expression `pattern`, plus optional `message`,
-`kinds`, `folders`, `exclude_folders`, `path_pattern` and `ignore_line_pattern`:
+`kinds`, `folders`, `exclude_folders`, `path_pattern`, `ignore_line_pattern`
+and `level` (`error`, the default, or `warning` for heuristic signals such as
+phrasing that often comes from generated text, where a match still needs a
+person's judgement):
 
 | Type | Meaning |
 | --- | --- |
@@ -70,6 +75,35 @@ an `id`, a `type` and a regular-expression `pattern`, plus optional `message`,
 | `forbid-in-code-span` | The pattern must not match the text of an inline code span |
 | `require` | The pattern must match at least one body line outside fenced code |
 | `filename` | The file name without `.md` must match the pattern |
+
+## Compare two revisions
+
+`revision-diff ID --from SHA [--to SHA|current]` compares two recorded
+revisions of one note sentence by sentence (SHA prefixes of 8+ characters are
+accepted; `history ID` lists them). It reports kept, reworded, deleted and
+added sentences, marks rewordings that only change punctuation, and gives an
+overall `similarity`. It changes no note (like `get`, it lets the library
+record edits made outside it) and exists to learn from the owner's edits to an
+assistant draft; deciding what an edit means is left to the person.
+
+```sh
+markdown-library --vault /absolute/vault history NOTE_ID
+markdown-library --vault /absolute/vault revision-diff NOTE_ID --from 1a2b3c4d
+```
+
+## Optional Claude Code write guard
+
+`scripts/library-write-guard.py` is a Claude Code hook for one Vault. With a
+private config naming reference notes (for example a writing-preference note),
+it denies note-body writes (`create`, `import`, `replace`, and `edit`,
+`publish-article`, `prepare-work-review` with `--apply`; the library MCP write
+tools; Edit/Write on Vault Markdown) until the session has read those notes in
+full. Moves, merges, archiving, rename-only edits, checks and other programs
+are not affected. It fails open and is a reminder for cooperative agents, not a
+security boundary; the script's docstring gives the config and hook events.
+Set `LIBRARY_WRITE_GUARD=off` to turn it off for one session.
+
+## Read notes
 
 ```sh
 markdown-library --vault /absolute/vault search --query game --limit 10

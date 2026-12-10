@@ -115,6 +115,27 @@ class EditorialCheckTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(main(['--vault', str(self.vault), 'check', '--rules', str(other)]), 2)
 
+    def test_warning_level_is_reported_but_keeps_result_clean(self):
+        self.library.create('这款游戏彰显了团队的匠心。\n\n这一点未核实。', title='a')
+        warn = {'id': 'cliche', 'type': 'forbid', 'pattern': '彰显', 'level': 'warning', 'message': '常见套话'}
+        self.rules(warn)
+        result = check_notes(self.library)
+        self.assertEqual((result['clean'], result['total'], result['errors'], result['warnings']), (True, 1, 0, 1))
+        self.assertEqual([(row['rule'], row['level']) for row in result['findings']], [('cliche', 'warning')])
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['--vault', str(self.vault), 'check']), 0)
+        self.rules(warn, {'id': 'no-status', 'type': 'forbid', 'pattern': '未核实'})
+        result = check_notes(self.library)
+        self.assertEqual((result['clean'], result['errors'], result['warnings']), (False, 1, 1))
+        self.assertEqual(sorted(row['level'] for row in result['findings']), ['error', 'warning'])
+        limited = check_notes(self.library, limit=1)
+        self.assertEqual(([row['rule'] for row in limited['findings']], limited['truncated']), (['no-status'], True))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(['--vault', str(self.vault), 'check']), 2)
+        self.rules(warn | {'level': 'note'})
+        with self.assertRaises(LibraryError):
+            check_notes(self.library)
+
 
 if __name__ == '__main__':
     unittest.main()
