@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,17 @@ _COOKIE = "__Host-library-owner"
 _CALLBACK = "https://chatgpt.com/connector_platform_oauth_redirect"
 _CONNECTOR_CALLBACK = re.compile(r"https://chatgpt\.com/connector/oauth/[A-Za-z0-9_-]{1,200}\Z")
 _LOOPBACK_CALLBACK_PATH = re.compile(r"/callback(?:/[A-Za-z0-9_-]{1,200})?\Z")
+_HEADER_NAME = re.compile(r"[A-Za-z0-9-]{1,64}\Z")
+# Wrong owner passwords tolerated for one pending authorization request. After
+# this many the request is deleted and the owner starts a new login.
+MAX_PENDING_FAILURES = 5
+# A dynamically registered client that never received an authorization code is
+# removed this long after registration. Clients that were ever authorized, and
+# clients registered before this tracking existed, are never removed automatically.
+IDLE_CLIENT_SECONDS = 30 * 86400
+# Objects row marking a client that has not been authorized yet; its ``expires``
+# is the time from which the idle client may be removed.
+_UNAUTHORIZED = "unauthorized-client"
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store", "Pragma": "no-cache",
     "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
@@ -100,8 +112,15 @@ class PersonalOAuthProvider:
     """
 
     def __init__(self, db_path, issuer_url: str, resource_url: str,
-                 owner_password_hash: str, allowed_redirect_uris=()):
+                 owner_password_hash: str, allowed_redirect_uris=(), client_ip_header=None):
         _password_parts(owner_password_hash)
+        # Optional header carrying the visitor address for per-IP login limits.
+        # Only set it when the reverse proxy always overwrites this header;
+        # otherwise visitors could choose their own rate-limit bucket.
+        if client_ip_header is not None and (not isinstance(client_ip_header, str)
+                                             or not _HEADER_NAME.fullmatch(client_ip_header)):
+            raise ValueError("client_ip_header must be a plain HTTP header name")
+        self.client_ip_header = client_ip_header.lower() if client_ip_header else None
         self.issuer_url = self._https_url(issuer_url)
         self.resource_url = self._https_url(resource_url)
         self.owner_password_hash = owner_password_hash
@@ -174,6 +193,44 @@ class PersonalOAuthProvider:
             db.execute("UPDATE limits SET count=count+1 WHERE key=?", (key,))
             return True
 
+    def _refund(self, key: str):
+        """Return one unit reserved by ``_limit`` (the attempt did not fail)."""
+        with self._connect() as db:
+            db.execute("UPDATE limits SET count=count-1 WHERE key=? AND count>0", (key,))
+
+    def _client_ip(self, request: Request) -> str:
+        if not self.client_ip_header:
+            return request.client.host if request.client else "unknown"
+        values = request.headers.getlist(self.client_ip_header)
+        try:
+            address = ipaddress.ip_address(values[0].strip()) if len(values) == 1 else None
+        except ValueError:
+            address = None
+        if address is None:
+            return "unknown"
+        if address.version == 6:
+            if address.ipv4_mapped is not None:
+                return str(address.ipv4_mapped)
+            # One IPv6 subscriber normally controls a whole /64.
+            return str(ipaddress.ip_network(f"{address}/64", strict=False))
+        return str(address)
+
+    def _record_password_failure(self, pending: str):
+        """Count a wrong password for this pending request; drop it at the limit."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT payload FROM objects WHERE kind='pending' AND digest=? AND expires>?",
+                             (_digest(pending), time.time())).fetchone()
+            if row is None:
+                return
+            data = json.loads(row["payload"])
+            data["failures"] = data.get("failures", 0) + 1
+            if data["failures"] >= MAX_PENDING_FAILURES:
+                db.execute("DELETE FROM objects WHERE kind='pending' AND digest=?", (_digest(pending),))
+            else:
+                db.execute("UPDATE objects SET payload=? WHERE kind='pending' AND digest=?",
+                           (json.dumps(data), _digest(pending)))
+
     def _load(self, kind, raw):
         if not isinstance(raw, str) or not 16 <= len(raw) <= 512:
             return None
@@ -206,12 +263,29 @@ class PersonalOAuthProvider:
             raise RegistrationError("invalid_client_metadata", "Client metadata is too large")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._remove_idle_clients(db)
             if db.execute("SELECT count(*) FROM clients").fetchone()[0] >= 1000:
                 raise RegistrationError("invalid_client_metadata", "Client registration capacity reached")
             try:
                 db.execute("INSERT INTO clients VALUES (?,?)", (client_info.client_id, payload))
             except sqlite3.IntegrityError:
                 raise RegistrationError("invalid_client_metadata", "Client already registered") from None
+            self._store(db, _UNAUTHORIZED, client_info.client_id, {"client_id": client_info.client_id},
+                        time.time() + IDLE_CLIENT_SECONDS)
+
+    @staticmethod
+    def _remove_idle_clients(db):
+        """Delete never-authorized clients past their idle period (no live login)."""
+        now = time.time()
+        rows = db.execute("SELECT digest,payload FROM objects WHERE kind=? AND expires<=?",
+                          (_UNAUTHORIZED, now)).fetchall()
+        for row in rows:
+            client_id = json.loads(row["payload"])["client_id"]
+            if db.execute("SELECT 1 FROM objects WHERE kind='pending' AND expires>? "
+                          "AND json_extract(payload,'$.client_id')=?", (now, client_id)).fetchone():
+                continue
+            db.execute("DELETE FROM clients WHERE id=?", (client_id,))
+            db.execute("DELETE FROM objects WHERE kind=? AND digest=?", (_UNAUTHORIZED, row["digest"]))
 
     async def authorize(self, client, params):
         if not self._allowed_redirect(str(params.redirect_uri)) or str(params.redirect_uri) not in [str(u) for u in client.redirect_uris or []]:
@@ -228,7 +302,8 @@ class PersonalOAuthProvider:
         pending = secrets.token_urlsafe(32)
         params = params.model_copy(update={"resource": self.resource_url, "scopes": scopes})
         with self._connect() as db:
-            db.execute("DELETE FROM objects WHERE expires<?", (time.time(),))
+            # Idle-client markers use expires as a removal date; only registration removes them.
+            db.execute("DELETE FROM objects WHERE expires<? AND kind!=?", (time.time(), _UNAUTHORIZED))
             self._store(db, "pending", pending,
                         {"client_id": client.client_id, "params": params.model_dump(mode="json")}, time.time() + 600)
         return self.issuer_url + "/login?" + urlencode({"request": pending})
@@ -301,7 +376,8 @@ class PersonalOAuthProvider:
     def revoke_all_tokens(self):
         """Local operator action: invalidate every grant, token and browser login."""
         with self._connect() as db:
-            db.execute("DELETE FROM objects")
+            # Idle-client markers are bookkeeping, not grants; keep them.
+            db.execute("DELETE FROM objects WHERE kind!=?", (_UNAUTHORIZED,))
 
     def delete_client(self, client_id):
         """Local operator action: remove a client and all its authorization state."""
@@ -368,12 +444,15 @@ class PersonalOAuthProvider:
 main{{max-width:480px;margin:8vh auto;padding:32px;background:white;border:1px solid #e4e4df;border-radius:16px}}
 h1{{font-size:24px;margin-top:0}}input[type=password]{{display:block;box-sizing:border-box;width:100%;padding:12px;margin-top:8px;border:1px solid #aaa;border-radius:8px;font:inherit}}
 button{{padding:10px 18px;border:0;border-radius:8px;background:#252b27;color:white;font:inherit;cursor:pointer}}
-button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-size:13px;color:#666;overflow-wrap:anywhere}}label{{display:block;margin-top:24px}}</style>
+button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-size:13px;color:#666;overflow-wrap:anywhere}}label{{display:block;margin-top:24px}}
+.note{{font-size:14px;color:#555}}dl{{margin:0}}dt{{font-size:14px;color:#555}}dd{{margin:0 0 8px;overflow-wrap:anywhere}}</style>
 <main><h1>连接个人内容库</h1>
 <p><strong>{esc(client.client_name or '当前客户端')}</strong> 请求访问你的私人内容库。</p>
+<p class="note">名称由客户端自行填写。请核对下方回调地址是否属于你正在连接的应用；不认识就取消。</p>
+<dl><dt>回调地址</dt><dd><code>{esc(str(data['params']['redirect_uri']))}</code></dd>
+<dt>客户端 ID</dt><dd><code>{esc(client.client_id or '')}</code></dd></dl>
 <p>允许后可以读取私人笔记，以及保存和恢复当前稿。网站发布需要通过原来的发布入口另行操作。</p>
-<details><summary>连接详情</summary><p>权限：{esc(', '.join(data['params']['scopes']))}</p>
-<p>回调地址：{esc(str(data['params']['redirect_uri']))}</p></details>
+<details><summary>连接详情</summary><p>权限：{esc(', '.join(data['params']['scopes']))}</p></details>
 <form method="post" action="{esc(self.issuer_url + '/login', quote=True)}">
 <input type="hidden" name="request" value="{esc(pending, quote=True)}">
 <input type="hidden" name="csrf" value="{esc(csrf, quote=True)}">
@@ -409,14 +488,22 @@ button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-si
         if decision not in {"allow", "deny"}:
             return self._error("Choose authorize or deny")
         if decision == "allow":
-            ip = request.client.host if request.client else "unknown"
-            if not self._limit("login-ip:" + _digest(ip), 10, 900) or not self._limit("login-global", 40, 900):
-                return self._error("Too many attempts. Please retry in 15 minutes.", 429)
-            # This private single-owner endpoint is rate-limited before the fixed-cost
-            # KDF. Keep verification in-process; no password enters a work queue.
+            # Reserve one attempt in each limiter before the fixed-cost KDF, so
+            # concurrent guesses stay bounded; return it unless the password fails.
+            reserved = []
+            for key, maximum in (("login-ip:" + _digest(self._client_ip(request)), 10), ("login-global", 40)):
+                if not self._limit(key, maximum, 900):
+                    for earlier in reserved:
+                        self._refund(earlier)
+                    return self._error("Too many attempts. Please retry in 15 minutes.", 429)
+                reserved.append(key)
+            # Keep verification in-process; no password enters a work queue.
             valid = verify_owner_password(value("password"), self.owner_password_hash)
             if not valid:
+                self._record_password_failure(pending)
                 return self._error("Password was not accepted. Reload authorization to retry.", 403)
+            for key in reserved:
+                self._refund(key)
         params = AuthorizationParams.model_validate(data["params"])
         code = secrets.token_urlsafe(32)
         with self._connect() as db:
@@ -430,6 +517,8 @@ button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-si
                 grant = {"client_id": data["client_id"], "subject": "owner", "expires_at": expires,
                          **params.model_dump(mode="json", exclude={"state"})}
                 self._store(db, "code", code, grant, expires)
+                db.execute("DELETE FROM objects WHERE kind=? AND digest=?",
+                           (_UNAUTHORIZED, _digest(data["client_id"])))
         uri = construct_redirect_uri(str(params.redirect_uri), state=params.state,
                                      **({"code": code} if decision == "allow" else {"error": "access_denied"}))
         response = RedirectResponse(uri, status_code=303,
@@ -456,7 +545,8 @@ class _GuardedEndpoint:
                 return await JSONResponse({"error": "invalid_request"}, status_code=413, headers=_SECURITY_HEADERS)(scope, receive, send)
             if not message.get("more_body", False):
                 break
-        if self.path == "/register" and not self.provider._limit("registration-global", 100, 86400):
+        registering = self.path == "/register"
+        if registering and not self.provider._limit("registration-global", 100, 86400):
             return await JSONResponse({"error": "temporarily_unavailable"}, status_code=429, headers=_SECURITY_HEADERS)(scope, receive, send)
         if self.path == "/token":
             content_type = dict(scope.get("headers", [])).get(b"content-type", b"").decode("latin1").split(";")[0].strip().lower()
@@ -492,4 +582,18 @@ class _GuardedEndpoint:
                 delivered = True
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
             return await receive()
-        await self.app(scope, replay, send)
+        if not registering:
+            return await self.app(scope, replay, send)
+        # The daily budget is reserved atomically above, but only a stored
+        # client keeps it: invalid or rejected bodies return their unit.
+        registered = False
+        async def observe(message):
+            nonlocal registered
+            if message["type"] == "http.response.start":
+                registered = message["status"] == 201
+            await send(message)
+        try:
+            await self.app(scope, replay, observe)
+        finally:
+            if not registered:
+                self.provider._refund("registration-global")

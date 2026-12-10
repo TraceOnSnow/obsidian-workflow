@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.routing import Mount
 
 from markdown_library.mcp_oauth import (
@@ -43,6 +44,12 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
 
     def new_provider(self, **kwargs):
         return PersonalOAuthProvider(self.db_path, ISSUER, RESOURCE, self.password_hash, **kwargs)
+
+    async def use_provider(self, provider):
+        self.provider = provider
+        self.app = Starlette(routes=[Mount("/library-auth", routes=provider.auth_routes() + provider.login_routes())])
+        self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="https://traceonsnow.com", follow_redirects=False)
+        self.addAsyncCleanup(self.http.aclose)
 
     async def register(self, **kwargs):
         metadata = {"redirect_uris": [CALLBACK], "token_endpoint_auth_method": "none", "client_name": "Test client"}
@@ -242,15 +249,112 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_password_rate_limited_and_expired_browser_grant_rejected(self):
         client = (await self.register()).json()
+        for _ in range(2):
+            wrong, _ = await self.login_form(client)
+            for _ in range(5):
+                response = await self.http.post("/library-auth/login", data={**wrong, "password": "wrong"})
+                self.assertEqual(response.status_code, 403)
         form, _ = await self.login_form(client)
-        for _ in range(10):
-            response = await self.http.post("/library-auth/login", data={**form, "password": "wrong"})
-            self.assertEqual(response.status_code, 403)
         response = await self.http.post("/library-auth/login", data=form)
         self.assertEqual(response.status_code, 429)
         with sqlite3.connect(self.db_path) as db:
             db.execute("UPDATE objects SET expires=0 WHERE kind='pending'")
         self.assertEqual((await self.http.post("/library-auth/login", data=form)).status_code, 403)
+
+    async def test_trusted_client_ip_header_separates_login_limits(self):
+        await self.use_provider(self.new_provider(client_ip_header="X-Library-Client-IP"))
+        client = (await self.register()).json()
+        attacker = {"x-library-client-ip": "203.0.113.7"}
+        for _ in range(2):
+            wrong, _ = await self.login_form(client)
+            for _ in range(5):
+                response = await self.http.post("/library-auth/login", data={**wrong, "password": "wrong"}, headers=attacker)
+                self.assertEqual(response.status_code, 403)
+        form, _ = await self.login_form(client)
+        self.assertEqual((await self.http.post("/library-auth/login", data=form, headers=attacker)).status_code, 429)
+        response = await self.http.post("/library-auth/login", data=form, headers={"x-library-client-ip": " 198.51.100.9 "})
+        self.assertEqual(response.status_code, 303, response.text)
+
+    def test_client_ip_key_uses_only_a_configured_well_formed_header(self):
+        def request(*values, client=None):
+            return Request({"type": "http", "method": "POST", "path": "/login", "client": client,
+                            "headers": [(b"x-library-client-ip", value.encode()) for value in values]})
+        plain = self.new_provider()
+        self.assertEqual(plain._client_ip(request("203.0.113.7")), "unknown")
+        self.assertEqual(plain._client_ip(request("203.0.113.7", client=("192.0.2.1", 5))), "192.0.2.1")
+        trusted = self.new_provider(client_ip_header="x-library-client-ip")
+        self.assertEqual(trusted._client_ip(request(" 203.0.113.7 ")), "203.0.113.7")
+        for values in [(), ("not-an-ip",), ("203.0.113.7, 198.51.100.9",), ("203.0.113.7", "198.51.100.9"), ("",)]:
+            with self.subTest(values=values):
+                self.assertEqual(trusted._client_ip(request(*values, client=("192.0.2.1", 5))), "unknown")
+        # One IPv6 subscriber usually controls a whole /64; keep it in one bucket.
+        self.assertEqual(trusted._client_ip(request("2001:db8:1:2::1")), trusted._client_ip(request("2001:db8:1:2::ffff")))
+        self.assertNotEqual(trusted._client_ip(request("2001:db8:1:2::1")), trusted._client_ip(request("2001:db8:1:3::1")))
+        for bad in ["X Library", "x-ip\r\n", "", "x" * 100]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.new_provider(client_ip_header=bad)
+
+    async def test_successful_logins_do_not_consume_login_budget(self):
+        client = (await self.register()).json()
+        for _ in range(12):
+            await self.grant(client)
+        with sqlite3.connect(self.db_path) as db:
+            counts = dict(db.execute("SELECT key,count FROM limits WHERE key LIKE 'login-%'").fetchall())
+        self.assertTrue(all(count == 0 for count in counts.values()), counts)
+
+    async def test_pending_request_is_invalidated_after_repeated_wrong_passwords(self):
+        client = (await self.register()).json()
+        form, _ = await self.login_form(client)
+        for _ in range(4):
+            response = await self.http.post("/library-auth/login", data={**form, "password": "wrong"})
+            self.assertEqual(response.status_code, 403)
+        # Reloading the page refreshes browser secrets but keeps the failure count.
+        page = await self.http.get("/library-auth/login", params={"request": form["request"]})
+        self.assertEqual(page.status_code, 200)
+        form.update({name: html.unescape(value) for name, value in re.findall(r'name="(request|csrf)" value="([^"]+)"', page.text)})
+        self.assertEqual((await self.http.post("/library-auth/login", data={**form, "password": "wrong"})).status_code, 403)
+        self.assertEqual((await self.http.post("/library-auth/login", data=form)).status_code, 403)
+        self.assertIn("expired", (await self.http.get("/library-auth/login", params={"request": form["request"]})).text)
+        retry, _ = await self.login_form(client)
+        for _ in range(4):
+            await self.http.post("/library-auth/login", data={**retry, "password": "wrong"})
+        self.assertEqual((await self.http.post("/library-auth/login", data=retry)).status_code, 303)
+
+    async def test_invalid_registrations_do_not_consume_registration_budget(self):
+        for _ in range(100):
+            response = await self.register(redirect_uris=["https://evil.example/callback"])
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual((await self.register(scope="admin")).status_code, 400)
+        self.assertEqual((await self.register()).status_code, 201)
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE limits SET count=100 WHERE key='registration-global'")
+        self.assertEqual((await self.register()).status_code, 429)
+
+    async def test_idle_never_authorized_clients_expire_but_authorized_and_legacy_remain(self):
+        idle = (await self.register()).json()
+        authorized = (await self.register()).json()
+        await self.grant(authorized)
+        legacy = (await self.register()).json()
+        in_progress = (await self.register()).json()
+        with sqlite3.connect(self.db_path) as db:
+            # Clients registered before idle tracking carry no marker: keep them.
+            for row in db.execute("SELECT digest,payload FROM objects WHERE kind='unauthorized-client'").fetchall():
+                if legacy["client_id"] in row[1]:
+                    db.execute("DELETE FROM objects WHERE kind='unauthorized-client' AND digest=?", (row[0],))
+            db.execute("UPDATE objects SET expires=0 WHERE kind='unauthorized-client'")
+        self.assertEqual((await self.start(in_progress)).status_code, 302)
+        self.assertEqual((await self.start(authorized)).status_code, 302)
+        self.assertEqual((await self.register()).status_code, 201)
+        self.assertIsNone(await self.provider.get_client(idle["client_id"]))
+        for kept in (authorized, legacy, in_progress):
+            self.assertIsNotNone(await self.provider.get_client(kept["client_id"]))
+
+    async def test_consent_page_shows_client_id_and_exact_callback(self):
+        client = (await self.register(redirect_uris=["http://127.0.0.1:43123/callback/desk_1"])).json()
+        _, page = await self.login_form(client, redirect_uri="http://127.0.0.1:43123/callback/desk_1")
+        visible = page.text.split("<details", 1)[0]
+        self.assertIn(html.escape(client["client_id"]), visible)
+        self.assertIn("http://127.0.0.1:43123/callback/desk_1", visible)
 
     async def test_client_secret_authentication_and_refresh_scope_audience(self):
         client = (await self.register(token_endpoint_auth_method="client_secret_post")).json()
