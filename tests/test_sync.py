@@ -251,6 +251,11 @@ class SyncPlannerTests(unittest.TestCase):
         planned = action(publication, baseline, records, capabilities={"works_drafts_and_versions": True})
         self.assertEqual(planned["payload"], {"title": "new title"})
         publication["snapshot"]["properties"]["experiences"][0]["endedOn"] = "2026"
+        # The only row, edited in place, keeps its website ID (position binding).
+        planned = action(publication, baseline, records, capabilities={"works_drafts_and_versions": True})
+        self.assertEqual(planned["payload"]["experiences"], [{"id": "row-1", "endedOn": "2026"}])
+        # An edit plus a new row leaves no certain match: review.
+        publication["snapshot"]["properties"]["experiences"].append({"endedOn": "2027"})
         self.assertEqual(action(publication, baseline, records)["reason"], "array-row-identity-review")
 
     def test_populated_relationships_and_nested_unknown_fields_are_not_forwarded(self):

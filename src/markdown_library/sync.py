@@ -233,7 +233,10 @@ def _bind_experience_ids(local_rows: Any, remote_rows: Any) -> list[dict[str, An
 
     A local row without an ID takes the ID of the one website row with the same
     startedOn/endedOn, when that pair is unique on both sides and the website
-    row is not already referenced by ID. Rows left without an ID are new and
+    row is not already referenced by ID. When the row count is unchanged and
+    exactly one local row and one website row are still unmatched at the same
+    position, that row is taken as edited in place and keeps the website ID.
+    Rows left without an ID are new and
     are sent without one; Payload assigns the ID and read-back tolerates
     server-filled row IDs. Returns None (review required) unless every website
     row is accounted for, so no existing row identity is replaced or dropped.
@@ -261,6 +264,15 @@ def _bind_experience_ids(local_rows: Any, remote_rows: Any) -> list[dict[str, An
         if len(candidates) == 1 and sum(dates(other) == dates(row) for other in missing) == 1:
             result[index]["id"] = candidates[0]["id"]
             referenced.add(candidates[0]["id"])
+    # Same row count and exactly one row left on each side, at the same
+    # position: the row was edited in place (typically its dates), so it keeps
+    # its website ID. This is an inference; anything less certain is reviewed.
+    left_local = [index for index, row in enumerate(result) if "id" not in row]
+    left_remote = [row["id"] for row in remote_rows if row["id"] not in referenced]
+    if (len(local_rows) == len(remote_rows) and len(left_local) == 1 and len(left_remote) == 1
+            and remote_rows[left_local[0]]["id"] == left_remote[0]):
+        result[left_local[0]]["id"] = left_remote[0]
+        referenced.add(left_remote[0])
     if any(value not in referenced for value in remote_ids):
         return None
     return result
@@ -374,8 +386,8 @@ def plan_sync(
                     continue
                 # Never erase existing Payload array-row identities by accident.
                 # Experience rows without an ID keep the website row they
-                # uniquely match by dates; anything else unaccounted for is
-                # still reviewed.
+                # uniquely match by dates, or the single row left at the same
+                # position; anything else unaccounted for is still reviewed.
                 bound_arrays = set()
                 if "experiences" in fields and fields["experiences"] and not all(
                         row.get("id") for row in fields["experiences"]):
