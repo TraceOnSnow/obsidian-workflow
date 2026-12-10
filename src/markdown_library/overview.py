@@ -9,7 +9,7 @@ from urllib.parse import quote, urlsplit
 
 from .bootstrap import _index
 from .core import LibraryError, _hash, _read, _split
-from .relations import canonical_article
+from .relations import canonical_article, roundup_sections
 from .sync import export_publication
 from .publication_navigation import strip_publication_navigation, set_publication_navigation
 
@@ -20,6 +20,25 @@ REPORT_PATH = "发布与同步状态.md"
 
 def _label(value):
     return str(value).replace("\n", " ").replace("|", "\\|").replace("[", "\\[").replace("]", "\\]")
+
+
+def _link(note):
+    path = (note.get("storage_path") or note.get("catalog_path")) if note.get("catalog_backed") else note["path"]
+    return f"[{_label(note['properties']['title'])}]({quote(path, safe='/')})"
+
+
+def _section_lines(library, notes, state):
+    """Works sharing an article whose card cannot open their own section on the website."""
+    missing = [(post, row) for post in roundup_sections(library, notes, state)
+               for row in post["works"] if row["heading"] is None]
+    if not missing:
+        return [], 0
+    lines = ["## 合集文章小标题", "",
+             "下列作品和其他作品关联同一篇文章，但文章里没有与作品名或别名相同的小标题（二到六级），网站卡片会跳到文章开头。"
+             "把小标题改成作品名，或在作品别名里加上小标题的文字即可；比较时不计标点、空格、全半角和大小写。", "",
+             "| 文章 | 作品 |", "| --- | --- |"]
+    lines += [f"| {_link(notes[post['id']])} | {_link(notes[row['id']])} |" for post, row in missing]
+    return lines + [""], len(missing)
 
 
 def _current_public_hash(library, note, notes):
@@ -295,8 +314,7 @@ def publication_overview(library, review, *, observed_at=None, apply=False):
             counts[f"public_{kind}"] += 1
         if current_differs:
             counts["current_differs_from_selection"] += 1
-        link_path = (note.get("storage_path") or note.get("catalog_path")) if note.get("catalog_backed") else note["path"]
-        link = f"[{_label(note['properties']['title'])}]({quote(link_path, safe='/')})"
+        link = _link(note)
         groups[group].append(f"| {link} | {kind} | {public_label} | {_label('；'.join(flags) or '所选版本未变化')} |")
     for note_id in sorted(set(items) | set(state["notes"])):
         if note_id in notes:
@@ -334,6 +352,9 @@ def publication_overview(library, review, *, observed_at=None, apply=False):
         title = selected.get("snapshot", {}).get("title") or record.get("path") or note_id
         groups["review"].append(f"| {_label(title)} | {_label(record.get('kind', ''))} | 本地当前文件缺失／已回收 | 按稳定身份核对；不推断网站删除 |")
         counts["review"] += 1
+    section_lines, missing_sections = _section_lines(library, notes, state)
+    if missing_sections:
+        counts["missing_sections"] = missing_sections
     observed_at = observed_at or datetime.now(timezone.utc).isoformat()
     lines = [MARKER, "# 发布与同步状态", "", f"状态生成时间：{observed_at}。内容或状态变化时刷新；尚未同步到服务器的本机修改不在本页内。", "",
              f"- 网站已公开：**{counts['public']}** 项（{counts['public_work']} 个作品、{counts['public_post']} 篇文章）。",
@@ -342,6 +363,7 @@ def publication_overview(library, review, *, observed_at=None, apply=False):
              *([f"- 已删除、库和网站都在回收站（可恢复）：**{counts['both_trash']}** 项。", ""] if counts['both_trash'] else []),
              *([f"- 已按明确确认永久清理：**{counts['purged']}** 项，保留防止重新导入的身份记录。", ""] if counts['purged'] else []),
              *article_lines,
+             *section_lines,
              "发布由明确选版决定，不由文件夹、评分、体验进度或普通保存决定。`status` 是作品体验进度；`payload_observed_status` 是历史观察值，都不是发布按钮。", "",
              "- Work：由稳定ID关联网站，保留标题与类型、评分、短评和体验记录；slug等网站资料由程序维护。正文先准备关联Post草稿，再明确发布。",
              "- Post：需要 `kind: post`、标题和固定 `link`（语言通常为 `zh`）；明确发布时才发布选定正文。",
