@@ -26,7 +26,7 @@ def post_base():
             'file.ext == "md"',
             '!/(^|\\/)\\./.matches(file.path)',
             '!/(^|\\/)(索引|AGENTS|README|SKILL)\\.md$/.matches(file.path)',
-            '!/(^|\\/)(copilot|assets|config|templates|TaskNotes)(\\/|$)/.matches(file.path)',
+            '!/(^|\\/)(copilot|assets|config|templates|TaskNotes|_types)(\\/|$)/.matches(file.path)',
             'kind == "post" || (file.inFolder("发表稿") && !kind)',
         ]},
         'formulas': {'entry': 'file.asLink(if(title, title, file.name))'},
