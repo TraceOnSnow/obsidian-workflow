@@ -15,6 +15,17 @@ substring, so Chinese needs no segmentation). Results are ordered by relevance,
 with title matches first, and each carries a short one-line `snippet` around the
 match. An empty query lists by path without snippets.
 
+`total`, `items` and `next_offset` only ever count notes that match every term,
+so their order and paging are the same as before. When fewer than three notes
+match (typically a whole spoken question typed without spaces), the first page
+also returns a separate `fallback` list that fills the page up to `--limit`:
+other notes ranked with the same scoring over the query's Latin words of two or
+more characters and its overlapping pairs of Chinese characters. Each fallback
+item is marked `"match": "terms"`; treat it as a candidate to read, not as a
+confirmed match. This needs no model, extra dependency or stored index, and the
+key is absent when there are enough exact matches, on later pages, or for an
+empty query.
+
 ## Fill the daily note's time section from recorded device activity
 
 `scripts/activitywatch-export.ps1` runs on the Windows computer that has

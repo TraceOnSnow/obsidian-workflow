@@ -17,11 +17,34 @@ def summary(note):
 
 
 MAX_QUERIES = 10
+# When the all-terms search finds fewer notes than this, the first page also
+# carries a separate ``fallback`` list ranked by single words and character pairs.
+FALLBACK_BELOW = 3
+
+_HAN = re.compile(r'[\u3400-\u9fff]+')
+_WORD = re.compile(r'[a-z0-9][a-z0-9.+#_-]*[a-z0-9+#]|[a-z0-9]')
 
 
-def search_notes(library, query='', *, kind=None, folder=None, limit=20, offset=0, queries=None):
+def query_terms(query):
+    """Latin words of two or more characters plus overlapping pairs of Chinese
+    characters, so a long spoken question still shares terms with a short note."""
+    folded = query.casefold()
+    words = [word for word in _WORD.findall(folded) if len(word) >= 2]
+    pairs = []
+    for run in _HAN.findall(folded):
+        pairs += [run[i:i + 2] for i in range(len(run) - 1)] or [run]
+    return list(dict.fromkeys(words + pairs))
+
+
+def search_notes(library, query='', *, kind=None, folder=None, limit=20, offset=0, queries=None,
+                 fallback=True):
     """One query returns a page; ``queries`` runs up to MAX_QUERIES separate
-    searches over a single index read and lock, one result block per query."""
+    searches over a single index read and lock, one result block per query.
+
+    ``items``, ``total`` and ``next_offset`` only ever describe notes matching
+    every space-separated term. When that finds fewer than FALLBACK_BELOW notes,
+    the first page adds ``fallback``: other notes ranked by the query's words and
+    character pairs, each marked ``match: terms``, to fill the page up to ``limit``."""
     library.validate()
     if kind not in (None, 'note', 'work', 'post') or not 1 <= limit <= 50 or offset < 0:
         raise LibraryError('Use kind note/work/post, limit 1..50, and nonnegative offset')
@@ -48,10 +71,15 @@ def search_notes(library, query='', *, kind=None, folder=None, limit=20, offset=
                 # place instead of keeping a derived index that could go stale.
                 scores = _relevance(notes, texts, terms)
                 hits.sort(key=lambda n: (-scores[n['id']], n['path']))
-            results.append({'total': len(hits), 'offset': offset,
+            result = {'total': len(hits), 'offset': offset,
                 'items': [summary(n) | ({'snippet': _snippet(n['markdown'], terms)} if terms else {})
                           for n in hits[offset:offset + limit]],
-                'next_offset': offset + limit if offset + limit < len(hits) else None})
+                'next_offset': offset + limit if offset + limit < len(hits) else None}
+            if fallback and terms and offset == 0 and len(hits) < FALLBACK_BELOW:
+                extra = _fallback(notes, scoped, texts, text, {n['id'] for n in hits}, limit - len(hits))
+                if extra:
+                    result['fallback'] = extra
+            results.append(result)
     if queries is None:
         return results[0]
     return {'results': [{'query': q} | r for q, r in zip(queries, results)]}
@@ -103,6 +131,18 @@ def _relevance(notes, texts, terms, *, k=1.2, b=0.75, title_weight=3.0):
             title = title_weight if term in str(note['properties']['title']).casefold() else 0.0
             scores[note['id']] += rarity * (frequency + title)
     return scores
+
+
+def _fallback(notes, scoped, texts, query, exclude, count):
+    """Best partial matches by query_terms, skipping notes already returned exactly."""
+    loose = query_terms(query)
+    if not loose or count <= 0:
+        return []
+    scores = _relevance(notes, texts, loose)
+    ranked = sorted((n for n in scoped if n['id'] not in exclude and scores[n['id']] > 0),
+                    key=lambda n: (-scores[n['id']], n['path']))
+    return [summary(n) | {'snippet': _snippet(n['markdown'], loose), 'match': 'terms'}
+            for n in ranked[:count]]
 
 
 def _snippet(markdown, terms, *, radius=60):
