@@ -48,6 +48,13 @@ IDLE_CLIENT_SECONDS = 30 * 86400
 # Objects row marking a client that has not been authorized yet; its ``expires``
 # is the time from which the idle client may be removed.
 _UNAUTHORIZED = "unauthorized-client"
+# Per-visitor budgets for the unauthenticated endpoints, applied only when a
+# trusted ``client_ip_header`` is configured: (limiter prefix, maximum, seconds).
+# They sit below the global budgets so one address cannot use those up alone.
+_SOURCE_LIMITS = {
+    "/register": ("registration-ip:", 10, 86400),
+    "/authorize": ("authorize-ip:", 60, 3600),
+}
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store", "Pragma": "no-cache",
     "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
@@ -413,7 +420,7 @@ class PersonalOAuthProvider:
         for index, route in enumerate(routes):
             if route.path == '/.well-known/oauth-authorization-server':
                 routes[index] = Route(route.path, public_metadata, methods=['GET', 'OPTIONS'])
-            elif route.path in {"/token", "/register", "/revoke"}:
+            elif route.path in {"/token", "/register", "/revoke", "/authorize"}:
                 routes[index] = Route(route.path, _GuardedEndpoint(self, route.app, route.path), methods=route.methods)
         return routes
 
@@ -528,7 +535,7 @@ button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-si
 
 
 class _GuardedEndpoint:
-    """Keep the SDK handlers; enforce bounded bodies and missing SDK audience check."""
+    """Keep the SDK handlers; enforce bounded bodies, per-visitor budgets and missing SDK audience check."""
     def __init__(self, provider, app, path):
         self.provider, self.app, self.path = provider, app, path
 
@@ -546,8 +553,20 @@ class _GuardedEndpoint:
             if not message.get("more_body", False):
                 break
         registering = self.path == "/register"
-        if registering and not self.provider._limit("registration-global", 100, 86400):
-            return await JSONResponse({"error": "temporarily_unavailable"}, status_code=429, headers=_SECURITY_HEADERS)(scope, receive, send)
+        reserved = []
+        source = _SOURCE_LIMITS.get(self.path)
+        if source and self.provider.client_ip_header:
+            prefix, maximum, seconds = source
+            key = prefix + _digest(self.provider._client_ip(Request(scope)))
+            if not self.provider._limit(key, maximum, seconds):
+                return await JSONResponse({"error": "temporarily_unavailable"}, status_code=429, headers=_SECURITY_HEADERS)(scope, receive, send)
+            reserved.append(key)
+        if registering:
+            if not self.provider._limit("registration-global", 100, 86400):
+                for key in reserved:
+                    self.provider._refund(key)
+                return await JSONResponse({"error": "temporarily_unavailable"}, status_code=429, headers=_SECURITY_HEADERS)(scope, receive, send)
+            reserved.append("registration-global")
         if self.path == "/token":
             content_type = dict(scope.get("headers", [])).get(b"content-type", b"").decode("latin1").split(";")[0].strip().lower()
             if content_type != "application/x-www-form-urlencoded":
@@ -584,8 +603,8 @@ class _GuardedEndpoint:
             return await receive()
         if not registering:
             return await self.app(scope, replay, send)
-        # The daily budget is reserved atomically above, but only a stored
-        # client keeps it: invalid or rejected bodies return their unit.
+        # The daily budgets are reserved atomically above, but only a stored
+        # client keeps them: invalid or rejected bodies return their units.
         registered = False
         async def observe(message):
             nonlocal registered
@@ -596,4 +615,5 @@ class _GuardedEndpoint:
             await self.app(scope, replay, observe)
         finally:
             if not registered:
-                self.provider._refund("registration-global")
+                for key in reserved:
+                    self.provider._refund(key)

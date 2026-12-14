@@ -320,6 +320,53 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
             await self.http.post("/library-auth/login", data={**retry, "password": "wrong"})
         self.assertEqual((await self.http.post("/library-auth/login", data=retry)).status_code, 303)
 
+    async def test_trusted_client_ip_header_bounds_authorize_per_visitor(self):
+        await self.use_provider(self.new_provider(client_ip_header="X-Library-Client-IP"))
+        client = (await self.register()).json()
+        busy = {"x-library-client-ip": "203.0.113.7"}
+        for _ in range(60):
+            self.assertEqual((await self.http.get("/library-auth/authorize", params=self.authorize_params(client),
+                                                  headers=busy)).status_code, 302)
+        self.assertEqual((await self.http.get("/library-auth/authorize", params=self.authorize_params(client),
+                                              headers=busy)).status_code, 429)
+        other = {"x-library-client-ip": "198.51.100.9"}
+        self.assertEqual((await self.http.get("/library-auth/authorize", params=self.authorize_params(client),
+                                              headers=other)).status_code, 302)
+
+    async def test_trusted_client_ip_header_bounds_registration_per_visitor(self):
+        await self.use_provider(self.new_provider(client_ip_header="X-Library-Client-IP"))
+        busy = {"x-library-client-ip": "203.0.113.7"}
+        # Rejected registrations return the per-visitor unit as well as the global one.
+        for _ in range(12):
+            response = await self.http.post("/library-auth/register", headers=busy, json={
+                "redirect_uris": ["https://evil.example/callback"], "token_endpoint_auth_method": "none"})
+            self.assertEqual(response.status_code, 400)
+        for _ in range(10):
+            self.assertEqual((await self.register_from(busy)).status_code, 201)
+        self.assertEqual((await self.register_from(busy)).status_code, 429)
+        self.assertEqual((await self.register_from({"x-library-client-ip": "198.51.100.9"})).status_code, 201)
+        with sqlite3.connect(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT count FROM limits WHERE key='registration-global'").fetchone()[0], 11)
+
+    async def test_per_visitor_budgets_are_off_without_trusted_header(self):
+        client = (await self.register()).json()
+        for _ in range(70):
+            self.assertEqual((await self.start(client)).status_code, 302)
+        for _ in range(11):
+            self.assertEqual((await self.register()).status_code, 201)
+        with sqlite3.connect(self.db_path) as db:
+            keys = [row[0] for row in db.execute("SELECT key FROM limits")]
+        self.assertFalse([key for key in keys if key.startswith(("authorize-ip:", "registration-ip:"))], keys)
+
+    def authorize_params(self, client):
+        return dict(client_id=client["client_id"], response_type="code", redirect_uri=CALLBACK,
+                    code_challenge=CHALLENGE, code_challenge_method="S256", resource=RESOURCE,
+                    scope=" ".join(OAUTH_SCOPES), state="client-state")
+
+    async def register_from(self, headers):
+        return await self.http.post("/library-auth/register", headers=headers, json={
+            "redirect_uris": [CALLBACK], "token_endpoint_auth_method": "none", "client_name": "Test client"})
+
     async def test_invalid_registrations_do_not_consume_registration_budget(self):
         for _ in range(100):
             response = await self.register(redirect_uris=["https://evil.example/callback"])
