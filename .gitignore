@@ -31,6 +31,7 @@ Thumbs.db
 /docs/*
 !/docs/article-publishing.md
 !/docs/content-operations.md
+!/docs/add-work.md
 /samples/
 /config/
 /assets/copilot/write-like-me/

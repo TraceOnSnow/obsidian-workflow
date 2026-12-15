@@ -114,6 +114,15 @@ class PayloadClient:
         return self._request("GET", f"/api/{collection}/{quote(str(remote_id), safe='')}",
                              {"draft": str(draft).lower(), "depth": 0, **({"trash": "true"} if trash else {})})
 
+    def metadata_search(self, work_type, query):
+        """Read-only search of the website's own metadata providers."""
+        return self._request("GET", "/api/metadata/search", {"type": work_type, "q": query})
+
+    def metadata_details(self, work_type, query, provider, external_id):
+        """Resolve one candidate the same search returned; the server never fetches a caller URL."""
+        return self._request("GET", "/api/metadata/details",
+                             {"type": work_type, "q": query, "provider": provider, "id": external_id})
+
     def create(self, collection, fields):
         self._collection(collection)
         return self._request("POST", f"/api/{collection}", {"draft": "true", "depth": 0}, fields)

@@ -139,6 +139,20 @@ def parser():
     article.add_argument('--api-key-env', default='HOMEPAGE_API_KEY')
     article.add_argument('--timeout', type=float, default=20)
     article.add_argument('--allow-loopback-http', action='store_true')
+    add_work = commands.add_parser('add-work', help='Preview or add Works: duplicate check, catalog row, readback; optional metadata, public card, limited sync and API check')
+    add_work.add_argument('--schema', action='store_true', help='Return the JSON request schema without reading a Vault')
+    add_work.add_argument('--request', help='JSON request file, or - for stdin')
+    add_work.add_argument('--apply', action='store_true', help='Write the library; without it nothing changes')
+    add_work.add_argument('--publish', action='store_true', help='Select the public card; only when the owner asked for it')
+    add_work.add_argument('--sync', action='store_true', help='Send these Works now with a limited sync, then verify them through the API')
+    add_work.add_argument('--lookup', action='store_true', help='Read-only preview that also checks the website and looks up metadata')
+    add_work.add_argument('--resume-pending', action='store_true', help='With --sync, continue these Works\' unconfirmed website drafts after review')
+    add_work.add_argument('--no-cover-check', action='store_true', help='Keep cover URLs without loading their first bytes')
+    add_work.add_argument('--client-env-file', help='Explicit private dotenv configuration; parsed as data, never executed')
+    add_work.add_argument('--url')
+    add_work.add_argument('--api-key-env', default='HOMEPAGE_API_KEY')
+    add_work.add_argument('--timeout', type=float, default=20)
+    add_work.add_argument('--allow-loopback-http', action='store_true')
     sync = commands.add_parser("sync-plan", help="Offline plan from selected snapshots and explicit remote/baseline JSON files")
     sync.add_argument("--remote", required=True, help="Complete remote records JSON: {works: [...], posts: [...]}")
     sync.add_argument("--baseline", required=True, help="Baseline JSON keyed by library ID; use {} initially")
@@ -249,6 +263,25 @@ def dispatch(arguments):
             url, key = client_settings(arguments.client_env_file, url=arguments.url, api_key_env=arguments.api_key_env)
             client = PayloadClient(url, key, arguments.timeout, allow_loopback_http=arguments.allow_loopback_http)
         return publish_article(Library(arguments.vault), request, client=client, apply=arguments.apply)
+    if arguments.command == 'add-work':
+        from .add_work import REQUEST_SCHEMA, add_works, check_cover
+        if arguments.schema:
+            if arguments.apply or arguments.request:
+                raise LibraryError('--schema cannot be combined with a request or apply')
+            return REQUEST_SCHEMA
+        if not arguments.request:
+            raise LibraryError('add-work requires --request or --schema')
+        request = json.loads(_read(arguments.request))
+        client = None
+        if arguments.sync or arguments.lookup or arguments.client_env_file or arguments.url:
+            from .article_publish import client_settings
+            from .transport import PayloadClient
+            url, key = client_settings(arguments.client_env_file, url=arguments.url, api_key_env=arguments.api_key_env)
+            client = PayloadClient(url, key, arguments.timeout, allow_loopback_http=arguments.allow_loopback_http)
+        return add_works(Library(arguments.vault), request, apply=arguments.apply, publish=arguments.publish,
+                         sync=arguments.sync, lookup=arguments.lookup, resume_pending=arguments.resume_pending,
+                         client=client,
+                         cover_checker=None if arguments.no_cover_check else check_cover)
     if arguments.command == 'edit':
         from .note_edit import REQUEST_SCHEMA, edit_note
         if arguments.schema:
@@ -401,6 +434,8 @@ def main(argv=None):
     try:
         output = dispatch(arguments)
         print(json.dumps(output, ensure_ascii=False, allow_nan=False))
+        if arguments.command == 'add-work' and output.get('status') in {'blocked', 'needs_review'}:
+            return 2
         if arguments.command == 'publish-article' and output.get('status') == 'needs_review':
             return 2
         if arguments.command == 'tracker-summary' and output.get('status') == 'needs_review':

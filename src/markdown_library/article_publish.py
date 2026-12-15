@@ -105,7 +105,7 @@ def client_settings(filename, *, url=None, api_key_env='HOMEPAGE_API_KEY'):
                 values[match[1]] = parts[0] if parts else ''
     origin, key = url or values.get('HOMEPAGE_URL'), values.get(api_key_env)
     if not origin or not key:
-        raise LibraryError('Article publication requires a configured origin and named API key')
+        raise LibraryError('Website access requires a configured origin and named API key')
     return origin, key
 
 
