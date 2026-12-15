@@ -2,8 +2,9 @@
 
 The production process only binds a Unix socket. HTTPS and the public hostname
 are supplied by the existing reverse proxy. Forwarded headers are not trusted,
-except the optional ``client_ip_header`` used only to key owner-login rate
-limits; configure it only when the proxy always overwrites that header.
+except the optional ``client_ip_header`` used only to key the per-visitor rate
+limits (owner login, client registration, authorization requests); configure it
+only when the proxy always overwrites that header.
 """
 from __future__ import annotations
 

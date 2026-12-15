@@ -358,6 +358,49 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
             keys = [row[0] for row in db.execute("SELECT key FROM limits")]
         self.assertFalse([key for key in keys if key.startswith(("authorize-ip:", "registration-ip:"))], keys)
 
+    async def test_per_visitor_refusals_say_when_to_retry(self):
+        await self.use_provider(self.new_provider(client_ip_header="X-Library-Client-IP"))
+        client = (await self.register()).json()
+        busy = {"x-library-client-ip": "203.0.113.7"}
+        for _ in range(60):
+            await self.http.get("/library-auth/authorize", params=self.authorize_params(client), headers=busy)
+        refused = await self.http.get("/library-auth/authorize", params=self.authorize_params(client), headers=busy)
+        self.assertEqual(refused.status_code, 429)
+        self.assertTrue(3500 <= int(refused.headers["retry-after"]) <= 3600, refused.headers)
+        for _ in range(10):
+            await self.register_from(busy)
+        refused = await self.register_from(busy)
+        self.assertEqual(refused.status_code, 429)
+        self.assertTrue(86000 <= int(refused.headers["retry-after"]) <= 86400, refused.headers)
+
+    async def test_unknown_source_meets_only_the_global_budgets(self):
+        # Configured header but a proxy that does not send it yet: everyone would
+        # share one tiny per-visitor bucket, which is worse than no header at all.
+        await self.use_provider(self.new_provider(client_ip_header="X-Library-Client-IP"))
+        client = (await self.register()).json()
+        for _ in range(70):
+            self.assertEqual((await self.start(client)).status_code, 302)
+        for _ in range(11):
+            self.assertEqual((await self.register()).status_code, 201)
+        with sqlite3.connect(self.db_path) as db:
+            keys = [row[0] for row in db.execute("SELECT key FROM limits")]
+        self.assertFalse([key for key in keys if key.startswith(("authorize-ip:", "registration-ip:"))], keys)
+
+    async def test_expired_limit_rows_are_pruned(self):
+        await self.use_provider(self.new_provider(client_ip_header="X-Library-Client-IP"))
+        client = (await self.register()).json()
+        for n in range(5):
+            await self.http.get("/library-auth/authorize", params=self.authorize_params(client),
+                                headers={"x-library-client-ip": f"203.0.113.{n}"})
+        with sqlite3.connect(self.db_path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM limits WHERE key LIKE 'authorize-ip:%'").fetchone()[0], 5)
+            db.execute("UPDATE limits SET start=start-86401")
+        await self.http.get("/library-auth/authorize", params=self.authorize_params(client),
+                            headers={"x-library-client-ip": "198.51.100.9"})
+        with sqlite3.connect(self.db_path) as db:
+            keys = [row[0] for row in db.execute("SELECT key FROM limits")]
+        self.assertEqual(len([key for key in keys if key.startswith("authorize-ip:")]), 1, keys)
+
     def authorize_params(self, client):
         return dict(client_id=client["client_id"], response_type="code", redirect_uri=CALLBACK,
                     code_challenge=CHALLENGE, code_challenge_method="S256", resource=RESOURCE,
