@@ -115,6 +115,8 @@ def build_server(vault: str | Path, *, read_only=False, fastmcp_options=None, pr
                      queries: list[str] | None = None) -> dict[str, Any]:
         """Find managed notes by text, kind or folder. Space-separated terms must all match;
         best matches come first. Returns IDs, hashes and a short snippet, not full private bodies.
+        If fewer than 3 notes match every term, the first page also has `fallback`: partial matches
+        ranked by single words and character pairs, each marked `match: terms`; check them before use.
         To look up several unrelated things (e.g. many titles), pass up to 10 `queries` instead of
         `query`: one call returns a separate result block per query."""
         from .note_queries import search_notes as search
