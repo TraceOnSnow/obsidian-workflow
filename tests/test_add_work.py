@@ -293,6 +293,46 @@ class AddWorkTests(unittest.TestCase):
                 self.run_add([work])
         self.assertTrue(idempotency_key({'title': 'Ａ  b', 'type': 'book'}) == idempotency_key({'title': 'a B', 'type': 'book'}))
 
+    def test_symbol_only_titles_keep_separate_identities(self):
+        self.assertNotEqual(idempotency_key({'title': '★', 'type': 'game'}), idempotency_key({'title': '!?', 'type': 'game'}))
+        first = self.run_add([{'title': '★', 'type': 'game'}], apply=True)['works'][0]
+        second = self.run_add([{'title': '!?', 'type': 'game'}], apply=True)['works'][0]
+        self.assertEqual((first['outcome'], second['outcome']), ('created', 'created'))
+        self.assertNotEqual(first['id'], second['id'])
+        again = self.run_add([{'title': '★', 'type': 'game'}], apply=True)['works'][0]
+        self.assertEqual((again['outcome'], again['id']), ('existing', first['id']))
+        blocked = self.run_add([{'title': ' ★ ', 'type': 'movie'}])
+        self.assertEqual(blocked['works'][0]['steps']['check']['matches'][0]['id'], first['id'])
+
+    def test_distinct_from_an_earlier_add_is_not_reported_as_existing(self):
+        work = {'title': 'Remade Game', 'type': 'game'}
+        created = self.run_add([work], apply=True)['works'][0]['id']
+        count = len(self.works())
+        result = self.run_add([{**work, 'distinct_from': [created]}], apply=True)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['works'][0]['outcome'], 'blocked')
+        self.assertEqual(len(self.works()), count)
+
+    def test_cover_check_only_reaches_public_https_addresses(self):
+        from urllib.request import Request
+        from markdown_library.add_work import _HttpsOnlyRedirect, _NotPublic, _public_address, check_cover
+        for url in ('https://127.0.0.1:3000/api/works', 'https://localhost/a.jpg', 'https://[::1]/a.jpg',
+                    'https://169.254.169.254/latest', 'https://10.1.2.3/a.jpg', 'https://[::ffff:127.0.0.1]/a.jpg'):
+            self.assertEqual(check_cover(url), {'ok': False, 'reason': 'not a public https address'}, url)
+        self.assertEqual(check_cover('http://cdn.example/a.jpg')['ok'], False)
+        self.assertEqual(_public_address('93.184.216.34', 443), '93.184.216.34')
+        redirect = _HttpsOnlyRedirect()
+        original = Request('https://cdn.example/a.jpg')
+        with self.assertRaises(_NotPublic):
+            redirect.redirect_request(original, None, 302, 'Found', {}, 'http://127.0.0.1/a.jpg')
+        self.assertEqual(redirect.redirect_request(original, None, 302, 'Found', {}, 'https://cdn2.example/a.jpg').full_url,
+                         'https://cdn2.example/a.jpg')
+        source = [{'provider': 'p', 'externalId': '1', 'url': 'https://x.example/', 'fetchedAt': '2026-01-01'}]
+        for cover in ('https://127.0.0.1/a.jpg', 'https://localhost/a.jpg', 'https://[fd00::1]/a.jpg'):
+            with self.assertRaises(LibraryError, msg=cover):
+                self.run_add([{'title': 'X', 'type': 'book',
+                               'metadata': {'from': 'manual', 'facts': {'coverUrl': cover}, 'sources': source}}])
+
     def test_cli_schema_preview_and_blocked_exit_code(self):
         out = StringIO()
         with redirect_stdout(out):

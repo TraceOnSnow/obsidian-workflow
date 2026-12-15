@@ -11,10 +11,16 @@ the Works it already created and repeats only what is still missing.
 from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
+import http.client
+import ipaddress
 import os
 import re
+import socket
+import ssl
 import unicodedata
-from urllib.request import Request, build_opener
+from urllib.parse import urlsplit
+from urllib.request import (HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request,
+                            build_opener)
 
 from .core import LibraryError, _now, _split
 from .sync import content_hash, export_publication
@@ -88,6 +94,16 @@ def _text(value, name, *, multiline=False):
 def _https(value, name):
     _text(value, name)
     if not re.fullmatch(r'https://[^\s/@]+(?:/\S*)?', value):
+        raise LibraryError(f'{name} must be a public https URL')
+    try:
+        host = urlsplit(value).hostname or ''
+    except ValueError:
+        raise LibraryError(f'{name} must be a public https URL') from None
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if host == 'localhost' or host.endswith('.localhost') or (literal is not None and not literal.is_global):
         raise LibraryError(f'{name} must be a public https URL')
 
 
@@ -183,9 +199,14 @@ def validate_request(request):
 
 
 def _key(text):
-    """Compare titles ignoring width, case, spaces, punctuation and symbols."""
+    """Compare titles ignoring width, case, spaces, punctuation and symbols.
+
+    A title made only of punctuation or symbols keeps them (without spaces), so
+    two different such titles neither share an identity nor escape the check.
+    """
     folded = unicodedata.normalize('NFKC', text).casefold()
-    return ''.join(c for c in folded if unicodedata.category(c)[0] not in 'PZSC')
+    return (''.join(c for c in folded if unicodedata.category(c)[0] not in 'PZSC')
+            or ''.join(c for c in folded if unicodedata.category(c)[0] not in 'ZC'))
 
 
 def _names(title, aliases):
@@ -284,6 +305,14 @@ def _plan(library, state, notes, request, remote=None):
         claimed = state['sources'].get(key, {}).get('id')
         entry = {'index': index, 'title': item['title'], 'type': item['type'], 'key': key,
                  'id': None, 'outcome': 'would-create', 'matches': []}
+        if claimed and claimed in item.get('distinct_from', []):
+            # The title and type identify an earlier add-work Work, but the caller
+            # says this is a different work. Do not report it as existing.
+            entry.update(id=claimed, outcome='blocked',
+                         reason='An earlier add-work run used this title and type for the listed Work; '
+                                'add this different work with a distinguishing title, or review.')
+            planned.append(entry)
+            continue
         if claimed:
             record = state['notes'].get(claimed, {})
             if claimed in notes:
@@ -332,14 +361,76 @@ def _remote_index(library, client):
     return {'unclaimed': [row for row in rows if str(row.get('id')) not in claimed]}
 
 
+class _NotPublic(OSError):
+    pass
+
+
+def _public_address(host, port):
+    """Resolve a cover host once; every address must be a public unicast one."""
+    found = []
+    for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        address = ipaddress.ip_address(info[4][0].split('%')[0])
+        if address.version == 6 and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if not address.is_global or address.is_multicast:
+            raise _NotPublic('cover host is not public')
+        found.append(info[4][0])
+    if not found:
+        raise _NotPublic('cover host has no address')
+    return found[0]
+
+
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    """Connect only to the checked public address, still verifying the host name."""
+
+    def connect(self):
+        address = _public_address(self.host, self.port)
+        sock = socket.create_connection((address, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _PublicHTTPSHandler(HTTPSHandler):
+    def __init__(self):
+        super().__init__()
+        self._cover_context = ssl.create_default_context()
+
+    def https_open(self, req):
+        return self.do_open(_PublicHTTPSConnection, req, context=self._cover_context)
+
+
+class _NoPlainHTTP(HTTPHandler):
+    def http_open(self, req):
+        raise _NotPublic('cover redirect left https')
+
+
+class _HttpsOnlyRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != 'https':
+            raise _NotPublic('cover redirect left https')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _cover_opener():
+    # No environment proxies: the address check must see the real destination.
+    return build_opener(ProxyHandler({}), _PublicHTTPSHandler(), _NoPlainHTTP(), _HttpsOnlyRedirect())
+
+
 def check_cover(url, *, opener=None, timeout=10):
-    """Fetch the first bytes without a referer; a cover must answer 200/206 with an image type."""
+    """Fetch the first bytes without a referer; a cover must answer 200/206 with an image type.
+
+    Only https to public addresses is followed, including every redirect, so a
+    cover URL cannot make this machine request loopback or private services.
+    """
+    if urlsplit(url).scheme != 'https':
+        return {'ok': False, 'reason': 'cover URL is not https'}
     request = Request(url, headers={'User-Agent': 'markdown-library/0.1', 'Range': 'bytes=0-1023'})
     try:
-        with (opener or build_opener()).open(request, timeout=timeout) as response:
+        with (opener or _cover_opener()).open(request, timeout=timeout) as response:
             status = getattr(response, 'status', None) or response.getcode()
             kind = (response.headers.get('Content-Type') or '').lower()
     except Exception as exc:
+        if isinstance(exc, _NotPublic) or isinstance(getattr(exc, 'reason', None), _NotPublic):
+            return {'ok': False, 'reason': 'not a public https address'}
         return {'ok': False, 'reason': type(exc).__name__}
     if status not in (200, 206) or not kind.startswith('image/'):
         return {'ok': False, 'reason': f'HTTP {status} {kind or "no content type"}'}
