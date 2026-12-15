@@ -20,6 +20,9 @@ MAX_QUERIES = 10
 # When the all-terms search finds fewer notes than this, the first page also
 # carries a separate ``fallback`` list ranked by single words and character pairs.
 FALLBACK_BELOW = 3
+# Each fallback term is a full pass over every note while the library lock is
+# held; a 500-character question would otherwise mean ~500 passes per query.
+MAX_FALLBACK_TERMS = 40
 
 _HAN = re.compile(r'[\u3400-\u9fff]+')
 _WORD = re.compile(r'[a-z0-9][a-z0-9.+#_-]*[a-z0-9+#]|[a-z0-9]')
@@ -27,13 +30,14 @@ _WORD = re.compile(r'[a-z0-9][a-z0-9.+#_-]*[a-z0-9+#]|[a-z0-9]')
 
 def query_terms(query):
     """Latin words of two or more characters plus overlapping pairs of Chinese
-    characters, so a long spoken question still shares terms with a short note."""
+    characters, so a long spoken question still shares terms with a short note.
+    At most MAX_FALLBACK_TERMS terms, in query order."""
     folded = query.casefold()
     words = [word for word in _WORD.findall(folded) if len(word) >= 2]
     pairs = []
     for run in _HAN.findall(folded):
         pairs += [run[i:i + 2] for i in range(len(run) - 1)] or [run]
-    return list(dict.fromkeys(words + pairs))
+    return list(dict.fromkeys(words + pairs))[:MAX_FALLBACK_TERMS]
 
 
 def search_notes(library, query='', *, kind=None, folder=None, limit=20, offset=0, queries=None,

@@ -5,7 +5,7 @@ import unittest
 
 from markdown_library import Library
 from markdown_library import LibraryError
-from markdown_library.note_queries import FALLBACK_BELOW, get_notes, query_terms, search_notes
+from markdown_library.note_queries import FALLBACK_BELOW, MAX_FALLBACK_TERMS, get_notes, query_terms, search_notes
 
 
 class NoteSearchTests(unittest.TestCase):
@@ -68,6 +68,8 @@ class NoteSearchTests(unittest.TestCase):
         self.assertEqual(query_terms('用 Python 写滑动窗口'), ['python', '用', '写滑', '滑动', '动窗', '窗口'])
         self.assertEqual(query_terms('a C++ 题'), ['c++', '题'])
         self.assertEqual(query_terms('  '), [])
+        long_question = ''.join(chr(0x4e00 + i * 7) for i in range(500))
+        self.assertEqual(query_terms(long_question), [long_question[i:i + 2] for i in range(MAX_FALLBACK_TERMS)])
 
     def test_spoken_question_without_spaces_gets_marked_fallback(self):
         result = search_notes(self.library, '上次面试那道滑动窗口题怎么做的')
