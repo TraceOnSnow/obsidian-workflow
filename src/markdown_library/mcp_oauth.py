@@ -48,6 +48,18 @@ IDLE_CLIENT_SECONDS = 30 * 86400
 # Objects row marking a client that has not been authorized yet; its ``expires``
 # is the time from which the idle client may be removed.
 _UNAUTHORIZED = "unauthorized-client"
+# Per-visitor budgets for the unauthenticated endpoints, applied only when a
+# trusted ``client_ip_header`` is configured: (limiter prefix, maximum, seconds).
+# They sit below the global budgets so one address cannot use those up alone.
+# A request whose address is unknown (header missing or malformed, i.e. the
+# proxy is not set up yet) only meets the global budgets, as before.
+_SOURCE_LIMITS = {
+    "/register": ("registration-ip:", 10, 86400),
+    "/authorize": ("authorize-ip:", 60, 3600),
+}
+# Longest limiter window. Rows older than this have expired whatever their key,
+# so they are pruned; per-visitor keys would otherwise accumulate forever.
+_LIMIT_HORIZON = 86400
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store", "Pragma": "no-cache",
     "Referrer-Policy": "same-origin", "X-Content-Type-Options": "nosniff",
@@ -148,6 +160,7 @@ class PersonalOAuthProvider:
                 CREATE INDEX IF NOT EXISTS object_family ON objects(family);
                 CREATE TABLE IF NOT EXISTS limits (
                     key TEXT PRIMARY KEY, start REAL NOT NULL, count INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS limit_start ON limits(start);
             """)
 
     @staticmethod
@@ -181,17 +194,27 @@ class PersonalOAuthProvider:
             return False
 
     def _limit(self, key: str, maximum: int, seconds: int) -> bool:
+        if seconds > _LIMIT_HORIZON:
+            raise ValueError("Limiter window exceeds the pruning horizon")
         now = time.time()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT start,count FROM limits WHERE key=?", (key,)).fetchone()
             if row is None or row["start"] + seconds <= now:
+                db.execute("DELETE FROM limits WHERE start<=?", (now - _LIMIT_HORIZON,))
                 db.execute("INSERT OR REPLACE INTO limits VALUES (?,?,1)", (key, now))
                 return True
             if row["count"] >= maximum:
                 return False
             db.execute("UPDATE limits SET count=count+1 WHERE key=?", (key,))
             return True
+
+    def _retry_after(self, key: str, seconds: int) -> dict:
+        """Retry-After header for a refused ``_limit`` call (whole seconds left)."""
+        with self._connect() as db:
+            row = db.execute("SELECT start FROM limits WHERE key=?", (key,)).fetchone()
+        left = int(row["start"] + seconds - time.time()) + 1 if row else 1
+        return {**_SECURITY_HEADERS, "Retry-After": str(max(1, min(left, seconds)))}
 
     def _refund(self, key: str):
         """Return one unit reserved by ``_limit`` (the attempt did not fail)."""
@@ -413,7 +436,7 @@ class PersonalOAuthProvider:
         for index, route in enumerate(routes):
             if route.path == '/.well-known/oauth-authorization-server':
                 routes[index] = Route(route.path, public_metadata, methods=['GET', 'OPTIONS'])
-            elif route.path in {"/token", "/register", "/revoke"}:
+            elif route.path in {"/token", "/register", "/revoke", "/authorize"}:
                 routes[index] = Route(route.path, _GuardedEndpoint(self, route.app, route.path), methods=route.methods)
         return routes
 
@@ -528,7 +551,7 @@ button[value=deny]{{background:#eee;color:#333;margin-left:8px}}details{{font-si
 
 
 class _GuardedEndpoint:
-    """Keep the SDK handlers; enforce bounded bodies and missing SDK audience check."""
+    """Keep the SDK handlers; enforce bounded bodies, per-visitor budgets and missing SDK audience check."""
     def __init__(self, provider, app, path):
         self.provider, self.app, self.path = provider, app, path
 
@@ -546,8 +569,23 @@ class _GuardedEndpoint:
             if not message.get("more_body", False):
                 break
         registering = self.path == "/register"
-        if registering and not self.provider._limit("registration-global", 100, 86400):
-            return await JSONResponse({"error": "temporarily_unavailable"}, status_code=429, headers=_SECURITY_HEADERS)(scope, receive, send)
+        reserved = []
+        source = _SOURCE_LIMITS.get(self.path)
+        address = self.provider._client_ip(Request(scope)) if source and self.provider.client_ip_header else "unknown"
+        if address != "unknown":
+            prefix, maximum, seconds = source
+            key = prefix + _digest(address)
+            if not self.provider._limit(key, maximum, seconds):
+                return await JSONResponse({"error": "temporarily_unavailable"}, status_code=429,
+                                          headers=self.provider._retry_after(key, seconds))(scope, receive, send)
+            reserved.append(key)
+        if registering:
+            if not self.provider._limit("registration-global", 100, 86400):
+                for key in reserved:
+                    self.provider._refund(key)
+                return await JSONResponse({"error": "temporarily_unavailable"}, status_code=429,
+                                          headers=self.provider._retry_after("registration-global", 86400))(scope, receive, send)
+            reserved.append("registration-global")
         if self.path == "/token":
             content_type = dict(scope.get("headers", [])).get(b"content-type", b"").decode("latin1").split(";")[0].strip().lower()
             if content_type != "application/x-www-form-urlencoded":
@@ -584,8 +622,8 @@ class _GuardedEndpoint:
             return await receive()
         if not registering:
             return await self.app(scope, replay, send)
-        # The daily budget is reserved atomically above, but only a stored
-        # client keeps it: invalid or rejected bodies return their unit.
+        # The daily budgets are reserved atomically above, but only a stored
+        # client keeps them: invalid or rejected bodies return their units.
         registered = False
         async def observe(message):
             nonlocal registered
@@ -596,4 +634,5 @@ class _GuardedEndpoint:
             await self.app(scope, replay, observe)
         finally:
             if not registered:
-                self.provider._refund("registration-global")
+                for key in reserved:
+                    self.provider._refund(key)
